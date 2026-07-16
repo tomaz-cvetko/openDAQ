@@ -43,7 +43,7 @@ void SignalEvent::updateType()
     if (eventType == SignalEventType::Gap)
         return;
 
-    if (domainDescriptor.assigned() and valueDescriptor.assigned())
+    if (domainDescriptor.assigned() && valueDescriptor.assigned())
     {
         eventType = SignalEventType::DomainAndValueChanged;
     }
