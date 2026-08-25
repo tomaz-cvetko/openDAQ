@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 #pragma once
-#include <opendaq/multi_reader/data_loss_monitor.h>
 #include <opendaq/multi_reader/input.h>
 #include <opendaq/multi_reader/read_coordinator.h>
 #include <opendaq/multi_reader/reader_state.h>
@@ -100,7 +99,6 @@ struct StateContext
     StateContext(const std::vector<Input*>& slots,
                  SynchronizationManager& syncManager,
                  ReadCoordinator& readCoordinator,
-                 DataLossMonitor& dataLossMonitor,
                  DataPlane& dataPlane,
                  std::optional<std::int64_t>& nextReadTick,
                  const std::string& currentMessage,
@@ -113,7 +111,6 @@ struct StateContext
         : slots(slots)
         , syncManager(syncManager)
         , readCoordinator(readCoordinator)
-        , dataLossMonitor(dataLossMonitor)
         , dataPlane(dataPlane)
         , nextReadTick(nextReadTick)
         , currentMessage(currentMessage)
@@ -130,7 +127,6 @@ struct StateContext
     const std::vector<Input*>& slots;
     SynchronizationManager& syncManager;
     ReadCoordinator& readCoordinator;
-    DataLossMonitor& dataLossMonitor;
     DataPlane& dataPlane;
 
     /// Common-domain tick of the next unread output sample; assigned when the evaluation

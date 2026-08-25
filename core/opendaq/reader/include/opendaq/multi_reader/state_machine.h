@@ -34,7 +34,7 @@ enum class StateId
     Error,         ///< Error. Every operation fails; terminal and latched
     Inactive,      ///< Inactive. No data flow; events are still adopted and surfaced
     Establishing,  ///< WaitingForConnections/Descriptors/Data, Synchronizing. Nothing readable yet
-    InputsFailed,  ///< Incompatible, SynchronizationFailed, DataLost. Persistent, needs consumer action
+    InputsFailed,  ///< Incompatible, SynchronizationFailed. Persistent, needs consumer action
     Ready          ///< Synchronized. Aligned blocks readable; the only state with a data-plane fast path
 };
 

@@ -560,7 +560,7 @@ SyncResult SynchronizationManager::synchronize(const std::vector<QueueReader*>& 
 void SynchronizationManager::clearSynchronization()
 {
     model.commonStart = nullptr;
-    // Every hard event (disconnect, used-set change, pending event, data loss, config change)
+    // Every hard event (disconnect, used-set change, pending event, config change)
     // reaches us through here, and each of them can move the data or the grid the latched target
     // was computed on - so the target goes with the established start. Only the soft case, an
     // input that has not yet received the packets to reach the target, keeps it (see

@@ -267,24 +267,6 @@ ErrCode MultiReaderBuilderImpl::getMaxSynchronizationDistance(IRatio** distance)
     return OPENDAQ_SUCCESS;
 }
 
-ErrCode MultiReaderBuilderImpl::setDataLossTimeout(IRatio* timeout)
-{
-    OPENDAQ_PARAM_NOT_NULL(timeout);
-    if (RatioPtr::Borrow(timeout).getNumerator() < 0)
-        return DAQ_MAKE_ERROR_INFO(OPENDAQ_ERR_INVALIDPARAMETER, "Data-loss timeout must not be negative.");
-
-    this->dataLossTimeout = timeout;
-    return OPENDAQ_SUCCESS;
-}
-
-ErrCode MultiReaderBuilderImpl::getDataLossTimeout(IRatio** timeout)
-{
-    OPENDAQ_PARAM_NOT_NULL(timeout);
-
-    *timeout = (this->dataLossTimeout.assigned() ? this->dataLossTimeout : Ratio(0, 1)).addRefAndReturn();
-    return OPENDAQ_SUCCESS;
-}
-
 /////////////////////
 ////
 //// FACTORIES

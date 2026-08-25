@@ -23,7 +23,6 @@
 #include <opendaq/data_packet_ptr.h>
 #include <opendaq/multi_reader_ptr.h>
 
-#include <chrono>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -41,11 +40,14 @@ namespace SumReader
  * - Two modes: `EqualRates` (all inputs must share one rate; one output sample per input
  *   sample) and `MultiRate` (inputs may differ in rate; one output sample per aligned block,
  *   i.e. the output runs at the GCD of the input rates and sums the coinciding-tick samples).
- * - Recoverable per-input failures (`Incompatible`, `SynchronizationFailed`, `DataLost`) park
- *   the affected ports (`setInputUsed(false)`) so the remaining inputs keep summing; parked
- *   ports are probed back automatically - immediately when the status reports an event on a
- *   parked input (unused-input events fire onDataAvailable, review Q5), and periodically
- *   every `RecoveryRetryInterval` seconds.
+ * - Recoverable per-input failures (`Incompatible`, `SynchronizationFailed`) park
+ *   the affected ports (`setInputUsed(false)`) so the remaining inputs keep summing; a parked
+ *   port is re-included when it proves itself alive, which is when the status reports an event
+ *   on it (unused-input events fire onDataAvailable, review Q5). The FB never speculatively
+ *   re-includes a port to find out whether it recovered: an input's port is deactivated while
+ *   parked, so its data is dropped at the connection and only an event can be evidence. A port
+ *   whose recovery would be data-only - a synchronization failure resolved by the producer
+ *   moving onto an alignable offset - therefore stays parked until the user acts.
  * - `IgnoreFaultyInputs` (default true) selects the parking behavior; when false, failing
  *   inputs are never excluded - the FB reports them and waits for every input to work.
  * - Unrecoverable reader failure (`Fail`) is reported as `ComponentStatus::Error` and stops
@@ -69,7 +71,6 @@ private:
     struct ParkedInfo
     {
         std::string reason;
-        std::chrono::steady_clock::time_point since;
     };
 
     std::string getNextPortID() const;
@@ -97,10 +98,9 @@ private:
 
     void parkPortLocked(const InputPortPtr& port, const std::string& reason);
     void unparkLocked(const std::string& portId);
-    void probePortLocked(const std::string& portId);
-    void maybeProbeLocked();
-    /// Q5 recovery path: probes a parked port whose per-input state reports Event.
-    bool probeEventfulParkedLocked(const MultiReaderStatusPtr& status);
+    /// Q5 recovery path: re-includes a parked port whose per-input state reports Event - the only
+    /// evidence a parked port can produce, since its deactivated port drops everything else.
+    bool reincludeEventfulParkedLocked(const MultiReaderStatusPtr& status);
     std::string describeFailedInputsLocked(const MultiReaderStatusPtr& status) const;
     void updateComponentStatusLocked();
 
@@ -120,14 +120,10 @@ private:
 
     // std::map: parked-port warnings enumerate in a deterministic order
     std::map<std::string, ParkedInfo> parkedPorts;
-    std::string probingPortId;
-    std::chrono::steady_clock::time_point lastProbeTime{};
     bool readerErrored = false;
 
     SumMode mode = SumMode::EqualRates;
-    double dataLossTimeoutSeconds = 5.0;
     double maxSyncDistanceSeconds = 5.0;
-    double recoveryRetryIntervalSeconds = 5.0;
     bool ignoreFaultyInputs = true;
     /// Non-empty while IgnoreFaultyInputs=false and inputs are failing (component status text)
     std::string failedInputsMessage;

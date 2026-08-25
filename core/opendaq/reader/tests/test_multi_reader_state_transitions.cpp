@@ -81,8 +81,6 @@ const char* stateName(ReaderState state)
             return "EventPending";
         case ReaderState::SynchronizationFailed:
             return "SynchronizationFailed";
-        case ReaderState::DataLost:
-            return "DataLost";
         case ReaderState::Error:
             return "Error";
     }
@@ -190,19 +188,6 @@ protected:
 
         multi = builder.addInputPorts(ports).build();
         bind();
-    }
-
-    /// Virtual time for the data-loss deadlines: no real sleeps, and the monitor's waiter thread
-    /// stays dormant so the tests drive every evaluation themselves.
-    void useVirtualClock()
-    {
-        virtualNow = std::chrono::steady_clock::now();
-        impl->setDataLossClockForTest([this] { return virtualNow; });
-    }
-
-    void advanceClock(std::chrono::seconds by)
-    {
-        virtualNow += by;
     }
 
     // --- Triggers. Each one settles the scheduler so the following observation is deterministic. ---
@@ -323,7 +308,6 @@ protected:
     MultiReaderPtr multi;
     MultiReaderImpl* impl{nullptr};
     std::vector<std::string> trace;
-    std::chrono::steady_clock::time_point virtualNow{};
 
 private:
     void bind()
@@ -629,73 +613,6 @@ TEST_P(MultiReaderStateTest, SynchronizationDistanceExceededAndRemedy)
         "ten seconds apart -> SynchronizationFailed[0] avail=0",
         // One used input left, so there is no distance to exceed
         "early input excluded -> Synchronized[] avail=2000",
-    });
-}
-
-// --- Data loss ----------------------------------------------------------------------------------
-
-TEST_P(MultiReaderStateTest, DataLossOnlyOnceTheInputCannotContribute)
-{
-    // Contract item 12, first half: the loss is in-band. An input whose producer went silent after
-    // delivering a readable block keeps the reader Synchronized until that block is consumed.
-    addSignal();
-    addSignal();
-    buildFromSignals(baseBuilder().setDataLossTimeout(Ratio(10, 1)));
-    useVirtualClock();
-
-    readEvents("read initial events");
-    sendAll();
-    probe("data on both");
-
-    advanceClock(std::chrono::seconds(12));
-    probe("deadline missed, block buffered");
-    readData("drain the block", 10);
-    probe("deadline missed, nothing buffered");
-
-    send(1);
-    probe("input 1 recovers");
-    send(0);
-    probe("input 0 recovers");
-
-    expectTrace({
-        "read initial events -> WaitingForData[0,1] status=Event events=2",
-        "data on both -> Synchronized[] avail=10",
-        // Both deadlines have expired, but the buffered pre-loss samples are still readable
-        "deadline missed, block buffered -> Synchronized[] avail=10",
-        "drain the block -> Synchronized[] status=Ok count=10",
-        "deadline missed, nothing buffered -> DataLost[0,1] avail=0",
-        // Recovery is per input, on its next packet
-        "input 1 recovers -> DataLost[0] avail=0",
-        "input 0 recovers -> Synchronized[] avail=10",
-    });
-}
-
-TEST_P(MultiReaderStateTest, DataLossWithSubBlockResidual)
-{
-    // Contract item 12, second half: "can no longer contribute" is < one aligned block, not empty.
-    // Input 0 runs at 750 Hz (divider 2) and input 1 at 500 Hz (divider 3), so the aligned block is
-    // six common-rate samples. After sending 4 and 3 native samples (8 and 9 common) and reading one
-    // block, each input keeps one native sample - 2 and 3 common-rate samples, unreadable because a
-    // block-aligned read floors to whole blocks. Gating the loss on an empty queue would stall the
-    // reader in Synchronized forever, never surfacing it.
-    addSignal(4, Ratio(1, 1500), LinearDataRule(2, 0));
-    addSignal(3, Ratio(1, 1500), LinearDataRule(3, 0));
-    buildFromSignals(baseBuilder().setDataLossTimeout(Ratio(10, 1)));
-    useVirtualClock();
-
-    readEvents("read initial events");
-    sendAll();
-    probe("data on both");
-    readData("read one block", 6);
-
-    advanceClock(std::chrono::seconds(12));
-    probe("deadline missed, residual buffered");
-
-    expectTrace({
-        "read initial events -> WaitingForData[0,1] status=Event events=2",
-        "data on both -> Synchronized[] avail=6",
-        "read one block -> Synchronized[] status=Ok count=6",
-        "deadline missed, residual buffered -> DataLost[0,1] avail=0",
     });
 }
 

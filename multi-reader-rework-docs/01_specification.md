@@ -144,17 +144,13 @@ schedule one coalesced task  iff  (eventMask & usedMask).any()
                                    || stateChangeNotify
 ```
 
-The scheduled task re-runs state evaluation and invokes the public `onDataAvailable` callback when an event is returnable, one full block is readable, **or** the reader has just recognized a condition the consumer must act on that carries neither returnable data nor a returnable event. This last case is a transition into an `InputsFailed` state (`Incompatible` / `SynchronizationFailed` / `DataLost`): once the descriptors that caused the failure are cached, no new event fires, and no data is ready, so nothing else would wake the consumer.
+The scheduled task re-runs state evaluation and invokes the public `onDataAvailable` callback when an event is returnable, one full block is readable, **or** the reader has just recognized a condition the consumer must act on that carries neither returnable data nor a returnable event. This last case is a transition into an `InputsFailed` state (`Incompatible` / `SynchronizationFailed`): once the descriptors that caused the failure are cached, no new event fires, and no data is ready, so nothing else would wake the consumer.
 
 Failure recognition **must** wake the consumer. The reader detects it on its own — a data-loss deadline elapses (scheduler-armed; see §3.6), or a re-included input's cached descriptors are re-evaluated as incompatible / unsynchronizable — and the recognition is itself the notification: the consumer must not have to poll or run its own liveness timer to discover a stalled or failing input. On the transition into `InputsFailed` the reader raises `onDataAvailable`, and the consumer reads the naming status (with per-input states) on its next `read()`. This keeps the consumer implementation lean — a single `onDataAvailable` handler plus a `read()` is sufficient to observe data, events, and failing inputs alike, including re-probing a parked input to see whether it recovered.
 
 `stateChangeNotify` is a latch set on entry to such a state (or when the set of affected inputs changes) and cleared once the consumer has been notified, so a single failure wakes the consumer exactly once and does not busy-loop while the failure is outstanding. Callback is never invoked from `packetReceived` and never while any internal lock is held. The "ready" meaning is phase-dependent: first sample while synchronizing, one full block while synchronized. Blocked reads with a timeout are woken through the same path plus a condition variable.
 
 `getAvailableCount` and the read methods process pending inputs synchronously — correctness never depends on the scheduler having run the coalesced task.
-
-### 3.6 `DataLossMonitor` (new)
-
-`setDataLossTimeout(t)`; `0` disables (default). A slot is **armed at the moment it becomes monitored** (used + connected + active), with its deadline set one full timeout ahead — arming is **not** deferred until the first packet. A first packet that never arrives is just as harmful as a producer that stops after delivering some, and both trip the same deadline. The timeout therefore also bounds a used input that is established (descriptors present) but delivers no data: it is reported `DataLost` at ladder step 9, rather than lingering in `WaitingForData` indefinitely. This is what lets a consumer's re-enabled-but-silent input — a probe of a producer that has gone quiet, whose queued data was dropped on re-enable — surface as a loss with no consumer-side timer. (An input that has not yet delivered even its initial descriptors precedes step 9 in the ladder and remains `WaitingForDescriptors`; a never-established input is not considered "lost". The initial descriptor event, once it arrives, refreshes the deadline, so the data timeout is measured from establishment.) Each arriving packet refreshes the slot's deadline to one timeout ahead. On expiry (scheduler-armed deadline; fires even with no further packets), the affected inputs form the lost set → `DataLost` state listing every lost input, and the reader raises the `onDataAvailable` callback (§3.5) so the consumer is notified of the loss without polling. The next packet from an input clears only that input; the reader leaves `DataLost` when the set is empty. Inactive, unused, and disconnected slots are not monitored; a slot re-arms from scratch each time it (re)enters the monitored set (e.g. after reconnect, reactivation, or `setInputUsed(true)`), so a stale pre-off arrival never counts toward a new deadline.
 
 ---
 
@@ -243,7 +239,6 @@ There is deliberately **no recovery-options enum** in the API: the sensible acti
 | `Synchronized` | Aligned blocks readable | `Ok`, data | — |
 | `EventPending` | Event(s) must be returned before data | `Event`, count 0 | read again (resync is automatic) |
 | `SynchronizationFailed` | Span/representability/common-tick failure | `Fail`, count 0 | reconnect / `setInputUsed(false)` / deactivate |
-| `DataLost` | A used input missed its packet deadline | `Fail`, count 0 | restore the stream / `setInputUsed(false)` |
 | `Error` | Internal invariant violated / disposed | `Fail`, `getValid()==false` | recreate the reader |
 
 `getValid()` is `false` only in `Error` (and after dispose). `getIsSynchronized()` ⇔ state `Synchronized`. All other conditions are recoverable in the same reader instance — no sticky `invalid` for descriptor/domain problems (today both `MultiReaderImpl::invalid` and `SignalReader::invalid` are sticky).
@@ -262,11 +257,10 @@ There is deliberately **no recovery-options enum** in the API: the sensible acti
 | 6 | Every used input has both descriptors? | `WaitingForDescriptors` |
 | 7 | Every used input locally valid (`QueueReader::isValid`)? | `Incompatible` (issues listed) |
 | 8 | Cross-input compatibility; (re)build `CommonModel` + `OutputTimeline` | `Incompatible` |
-| 9 | Any used input past its data-loss deadline? | `DataLost` |
-| 10 | Every used input has ≥ 1 sample? | `WaitingForData` |
-| 11 | Run §5 alignment | `Synchronizing` / `SynchronizationFailed` / `EventPending` |
-| 12 | Configure read pipelines (direct/resamplers) | `Incompatible` |
-| 13 | ≥ 1 complete block available? | `Synchronized` (else remain, waiting for data) |
+| 9 | Every used input has ≥ 1 sample? | `WaitingForData` |
+| 10 | Run §5 alignment | `Synchronizing` / `SynchronizationFailed` / `EventPending` |
+| 11 | Configure read pipelines (direct/resamplers) | `Incompatible` |
+| 12 | ≥ 1 complete block available? | `Synchronized` (else remain, waiting for data) |
 
 Step 13's block check gates only the `dataAvailable` callback and `getAvailableCount`, not the `Synchronized` state itself once alignment succeeded.
 
@@ -318,7 +312,7 @@ Buffer contract (unchanged shape): jagged arrays ordered by slot. Direct path: s
 
 ## 8. Public API
 
-The complete per-method error contract — which error codes each public method can return and when, including the two new reader-family codes for resampler implementations — is specified in `05_error_contract.md`. Its governing rule: error codes signal call failures (null arguments, invalid parameter values, unknown ids); data-stream conditions (unsynchronized, incompatible, events, data loss) are always reported through the status and state machine with a success-class return.
+The complete per-method error contract — which error codes each public method can return and when, including the two new reader-family codes for resampler implementations — is specified in `05_error_contract.md`. Its governing rule: error codes signal call failures (null arguments, invalid parameter values, unknown ids); data-stream conditions (unsynchronized, incompatible, events) are always reported through the status and state machine with a success-class return.
 
 ### 8.1 Unchanged (must keep working)
 
@@ -347,7 +341,7 @@ means rebuilding the reader (the documented dispose-and-rebuild pattern).
 ```
 enum class MultiReaderState : EnumType { Inactive, WaitingForConnections, WaitingForDescriptors,
     Incompatible, WaitingForData, Synchronizing, Synchronized, EventPending,
-    SynchronizationFailed, DataLost, Error };
+    SynchronizationFailed, Error };
 
 getState(MultiReaderState*)
 getStateMessage(IString**)                              // human-readable diagnostics

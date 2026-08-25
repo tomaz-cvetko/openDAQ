@@ -17,7 +17,6 @@
 #include <opendaq/multi_reader.h>
 #include <opendaq/multi_reader_status.h>
 
-#include <opendaq/multi_reader/data_loss_monitor.h>
 #include <opendaq/multi_reader/input.h>
 #include <opendaq/multi_reader_builder_ptr.h>
 #include <opendaq/multi_reader/notification_coordinator.h>
@@ -106,14 +105,6 @@ public:
     ErrCode INTERFACE_FUNC setMainInput(IString* id) override;
     ErrCode INTERFACE_FUNC getMainInput(IString** id) override;
 
-    /// Test hook: replaces the data-loss time source so deadline tests run on virtual time
-    /// with zero real sleeps. Inline so tests can call
-    /// it without the implementation being exported from the library.
-    void setDataLossClockForTest(multi_reader::DataLossMonitor::Clock clock)
-    {
-        dataLossMonitor->setClockForTest(std::move(clock));
-    }
-
     /// Test hook: derive the state exhaustively instead of asking the current behaviour for its own
     /// (narrower) reassessment. Running every characterization scenario both ways and comparing the
     /// traces is what verifies the narrow exit conditions - see docs/multi_reader_state_refactor.md §2.
@@ -133,8 +124,8 @@ public:
     /// Test hook: the internal state-machine verdict. The public ReadStatus is a lossy projection
     /// of it (four substates collapse into Preparing alone), so the state-machine characterization
     /// tests assert on this instead - they exist to prove a refactor computes the same substate for
-    /// the same observable inputs, which the projection cannot show. Inline for the same reason as
-    /// setDataLossClockForTest: the implementation is not exported from the library.
+    /// the same observable inputs, which the projection cannot show. Inline because: the
+    /// implementation is not exported from the library.
     StateSnapshotForTest getStateForTest()
     {
         std::lock_guard lock(mutex);
@@ -217,11 +208,6 @@ private:
     /// unreadable stale data drops that data (dropForInactive semantics) so the event can surface.
     /// @return true when any event became pending.
     bool exposeBuriedEventsLocked(const std::vector<SizeT>& culprits);
-    /// Slots whose packet deadline has passed AND which can no longer contribute a whole aligned
-    /// block. Loss is in-band: buffered pre-loss data stays readable, so a crossed deadline only
-    /// becomes DataLost once the input has less than one block left. Shared by every state that
-    /// has to decide whether a deadline ends what it is doing.
-    std::vector<SizeT> visibleLostSlotsLocked() const;
     /// The synchronized start as a tick of the reader's resolved domain read type; empty while not
     /// synchronized or when the start does not fit that type.
     std::optional<std::int64_t> readOffsetLocked() const;
@@ -326,7 +312,6 @@ private:
     /// Slot index of the explicitly selected main input; notFound when the default
     /// (first used input) applies or the selection is dangling.
     SizeT mainSlotIndexLocked() const;
-    void applyDataLossTimeoutLocked();
 
     static constexpr SizeT notFound = multi_reader::slotNotFound;
 
@@ -431,7 +416,6 @@ private:
     RatioPtr tickOffsetTolerance;  // deprecated; value ignored
     StringPtr mainInputId;         // explicitly selected main input; null -> first used input
     RatioPtr maxSynchronizationDistance;  // seconds; null/zero disables
-    RatioPtr dataLossTimeout;             // seconds; null/zero disables
     std::int64_t requiredCommonSampleRate = -1;
     Bool allowDifferentRates = true;
     bool startOnFullUnitOfDomain = false;
@@ -448,12 +432,10 @@ private:
     InputType typeOfInputs{InputType::Unknown};
 
     // Declared last on purpose: members destroy in reverse declaration order, so the
-    // monitor (whose waiter thread can trigger an evaluation) and the notification
-    // coordinator (whose queued task can do the same) are torn down before any member
-    // their callbacks touch - including on the constructor-throw unwinding path where
-    // ~MultiReaderImpl never runs
+    // notification coordinator is torn down before
+    // any member their callbacks touch - including on the constructor-throw unwinding
+    // path where ~MultiReaderImpl never runs
     std::unique_ptr<multi_reader::NotificationCoordinator> notificationCoordinator;
-    std::unique_ptr<multi_reader::DataLossMonitor> dataLossMonitor;
 };
 
 END_NAMESPACE_OPENDAQ

@@ -10,7 +10,7 @@ done.
 The multi reader's state is an 11-entry `ReaderState` enum that mixes three different things: *what the
 reader does* (nothing readable / serve aligned blocks / everything fails), *which rung of the derivation
 stopped* (`WaitingForConnections`, `WaitingForDescriptors`, `WaitingForData`), and *what is wrong*
-(`Incompatible`, `SynchronizationFailed`, `DataLost`, `EventPending`). Conflating the three means nothing
+(`Incompatible`, `SynchronizationFailed`, `EventPending`). Conflating the three means nothing
 can be reasoned about locally: `stateIdFor` exists only to map 11 substates onto 5 behaviour classes,
 `EventPending` has to be special-cased out of that table, and `Synchronizing` is not derivable from
 ground truth without reading a latch inside `SynchronizationManager`.
@@ -56,7 +56,7 @@ enum class ReaderState : EnumType   // ReaderBehavior today
 ### 1.1 Faults
 
 `FaultType`: `Unknown`, `Unconnected`, `MissingDescriptors`, `EventPending`, `Incompatible`,
-`NotAligned`, `SynchronizationFailed`, `DataLost`, with `Fault { type, detail, culprits }`. `detail` is
+`NotAligned`, `SynchronizationFailed`, with `Fault { type, detail, culprits }`. `detail` is
 the diagnostics verbatim from whichever component detected the fault — `SynchronizationManager`'s
 messages carry values (rates, distances) that type + culprits cannot reconstruct, and `getStateMessage`
 is the surface for exactly that.
@@ -77,21 +77,14 @@ The line is **how the fault is resolved**, not who is inconvenienced by it:
 |---|---|
 | `Unconnected` — a signal connects | `Incompatible` — descriptors or builder configuration |
 | `MissingDescriptors` — a descriptor arrives | `SynchronizationFailed` — exclude an input, pick a main input |
-| `NotAligned` — data arrives | `DataLost` — park the input (`setInputUsed(false)`), re-enable when it recovers |
-| `EventPending` — the consumer reads | `Unknown` — an internal inconsistency (see §1.4) |
+| `NotAligned` — data arrives | `Unknown` — an internal inconsistency (see §1.4) |
+| `EventPending` — the consumer reads | / |
 
 `EventPending` is the case that shows why "needs consumer interaction" is the wrong discriminator: a read
 is consumer action, but it is the ordinary protocol, not a reconfiguration. So the predicate that decides
 `Error` is `requiresReconfiguration(FaultType)` — the drafted `needConsumerInteraction` renamed to what it
 actually gates. `Error` ⇔ the settled fault requires reconfiguration, which makes the state a function of
 the fault rather than a separate judgement.
-
-`DataLost` is in the reconfiguration group: an input going silent is a serious non-standard operating
-condition, and the way a consumer handles it is to park the input (`setInputUsed(false)`) and re-enable it
-if it comes back — which is what the reference `SumReaderFb` already does with the whole `InputsFailed`
-family. A resuming producer therefore does not recover the reader on its own; the consumer's
-`setInputUsed` is the `UsedChanged` trigger that climbs back onto the ladder. The `stateChangeNotify`
-latch (§2.1) is what makes that workable, since a crossed deadline carries no packet to wake anyone.
 
 `Unknown = 0` is `Fault::type`'s default, so a `Fault` built without setting the type gets it. Classify it
 with the reconfiguration group: a construction slip that reads as "still preparing" looks like a healthy
@@ -166,8 +159,8 @@ InputState inputStateFor(FaultType);
 
 `readStatusFor`: `Preparing` for the read/produce-flow group, `Event` for `EventPending`, `InputsFailed`
 for the whole reconfiguration group — `Unknown` included, so it never returns `Fail`.
-`inputStateFor`: `Pending`, `Event`, and the matching `Incompatible` / `SynchronizationFailed` /
-`DataLost`; `Unknown` needs a total answer it can never actually give, since an internal fault names no
+`inputStateFor`: `Pending`, `Event`, and the matching `Incompatible` / `SynchronizationFailed`;
+`Unknown` needs a total answer it can never actually give, since an internal fault names no
 culprits. Both derive from `requiresReconfiguration` plus the `EventPending` case, so the grouping lives in
 one place; dropping the `default:` arm lets `-Wswitch` catch a new enumerator.
 
@@ -250,8 +243,8 @@ limit-reached path must fall *through* to them.
 **The settled fault wins outright.** Guarding the assignment on the standing fault's kind — "a
 reconfiguration fault cannot have been cleared by now" — reasons backwards: reconfiguration is exactly
 what the consumer does, and it is what triggered the settle. It also loses precedence: `Ready` →
-`Faulted(DataLost)` → `Establishing`, whose connection stage finds an input with no signal, would report
-`DataLost` while the actual blocker is `Unconnected`. Assign unconditionally; a fault whose cause persists
+`Faulted(<old fault>)` → `Establishing`, whose connection stage finds an input with no signal, would report
+`<old fault>` while the actual blocker is `Unconnected`. Assign unconditionally; a fault whose cause persists
 is re-derived next pass, since every stage re-reads ground truth.
 
 `latchStateChangeNotifyLocked` sets `notificationCoordinator->setStateChangeNotify(true)` when the settled
@@ -312,9 +305,8 @@ return from every path.
 | 8 | descriptors missing | stay, `MissingDescriptors` |
 | 9 | `refreshMainInputDescriptorsLocked()` | — |
 | 10 | per-input validity; `exposeBuriedEventsLocked` first | stay with `EventPending`, or → `Error`, `Faulted`, `Incompatible` |
-| 11 | `visibleLostSlotsLocked()` non-empty | → `Error`, `Faulted`, `DataLost` |
-| 12 | build the model if absent; `exposeBuriedEventsLocked` on failure | stay with `EventPending`, or → `Error`, `Faulted`, `Incompatible` |
-| 13 | — | → `Synchronizing`, `InputsReady` |
+| 11 | build the model if absent; `exposeBuriedEventsLocked` on failure | stay with `EventPending`, or → `Error`, `Faulted`, `Incompatible` |
+| 12 | — | → `Synchronizing`, `InputsReady` |
 
 Stages 5 and 7 carry the two all-slot event-bit suppressions (a used input without a signal; a connect
 handshake in flight). Both are cross-input rules about the *gate*, not the fault, and both are
@@ -330,11 +322,10 @@ discard.
 1. `drainUnusedSlotsLocked()`; clear-then-drain used slots; any unconnected or the set empty →
    `Establishing`, `ConnectionChanged`. `!isActive` → `Establishing`, `ActiveChanged`.
 2. leading events on any used input → stay, `EventPending`.
-3. `visibleLostSlotsLocked()` non-empty → `Error`, `Faulted`, `DataLost`.
-4. any used input with zero available samples → stay, `NotAligned`. Its own stage rather than folded into
+3. any used input with zero available samples → stay, `NotAligned`. Its own stage rather than folded into
    `synchronize()`, whose `collectFirstSamples` early-returns on the first empty input and would name one
    culprit where the reader should name all of them.
-5. `syncManager->synchronize(...)`:
+4. `syncManager->synchronize(...)`:
    - `Synchronized` → `readCoordinator->configure(...)`, `nextReadTick = readOffsetLocked()`;
      → `Ready`, `SynchronizationSucceeded`
    - `NeedMoreData` → stay, `NotAligned` with the result's culprits and message
@@ -354,7 +345,7 @@ discard.
    *reporting* of an event; the *consumption* ends it, through `readEventsLocked`'s `EventsConsumed`
    transition. Every `Ready` operation consults the fault before serving data (§4), and availability
    already stops at an event boundary, so nothing can be served past it.
-6. `visibleLostSlotsLocked()` non-empty → `Error`, `Faulted`, `DataLost`. `Ready` applies the "< one
+6. `visibleLostSlotsLocked()` non-empty → `Error`, `Faulted`. `Ready` applies the "< one
    aligned block" rule itself (`visibleLostSlotsLocked`, today's `deriveDataLoss` body, shared with
    `Establishing` stage 11 and `Synchronizing` step 3), so it only leaves once the loss is real.
 7. — → settled.
@@ -470,7 +461,7 @@ say so in the suite header.
 
 ## 9. Suggested commit sequence
 
-1. Finish `reader_state.h` (`DataLost` placement, `requiresReconfiguration`, the `Invalidated` rename)
+1. Finish `reader_state.h` (`requiresReconfiguration`, the `Invalidated` rename)
    plus `reader_state.cpp` with the name and projection functions. Nothing uses them yet.
 2. Remove the `invalid` mechanism (§1.4): the no-op `markAsInvalid`, the always-true `getIsValid`, the
    `disposed` flag, and the three early-outs replaced by state dispatch.

@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
-#include <unordered_set>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
 
@@ -80,16 +79,8 @@ void SumReaderFbImpl::initProperties()
     objPtr.getOnPropertyValueWrite("Mode") +=
         [this](PropertyObjectPtr&, PropertyValueEventArgsPtr&) { modeChanged(); };
 
-    objPtr.addProperty(FloatProperty("DataLossTimeout", 5.0));
-    objPtr.getOnPropertyValueWrite("DataLossTimeout") +=
-        [this](PropertyObjectPtr&, PropertyValueEventArgsPtr&) { readerConfigChanged(); };
-
     objPtr.addProperty(FloatProperty("MaxSynchronizationDistance", 5.0));
     objPtr.getOnPropertyValueWrite("MaxSynchronizationDistance") +=
-        [this](PropertyObjectPtr&, PropertyValueEventArgsPtr&) { readerConfigChanged(); };
-
-    objPtr.addProperty(FloatProperty("RecoveryRetryInterval", 5.0));
-    objPtr.getOnPropertyValueWrite("RecoveryRetryInterval") +=
         [this](PropertyObjectPtr&, PropertyValueEventArgsPtr&) { readerConfigChanged(); };
 
     // C6: true (default) = park failing inputs so the rest keep summing; false = never
@@ -155,8 +146,6 @@ bool SumReaderFbImpl::updateInputPortsLocked()
             cachedValueDescriptors.erase(portId);
             cachedDomainDescriptors.erase(portId);
             parkedPorts.erase(portId);
-            if (probingPortId == portId)
-                probingPortId.clear();
             readerPorts.erase(std::remove(readerPorts.begin(), readerPorts.end(), *it), readerPorts.end());
 
             this->inputPorts.removeItem(*it);
@@ -207,7 +196,6 @@ void SumReaderFbImpl::createReaderLocked()
                        .setDomainReadType(SampleType::Int64)
                        .setValueReadType(SampleType::Float64)
                        .setAllowDifferentSamplingRates(mode != SumMode::EqualRates)
-                       .setDataLossTimeout(secondsToRatio(dataLossTimeoutSeconds))
                        .setMaxSynchronizationDistance(secondsToRatio(maxSyncDistanceSeconds))
                        .setInputPortNotificationMethod(notificationMode);
 
@@ -222,14 +210,13 @@ void SumReaderFbImpl::createReaderLocked()
     readerPorts.push_back(disconnectedPort);
 
     parkedPorts.clear();
-    probingPortId.clear();
     failedInputsMessage.clear();
     readerErrored = false;
     rateModelDirty = true;
 
     // The external listener stays for topology notifications (connect/disconnect reach the FB
-    // through the reader's forwarding - the slots own the ports' listener seats) and for
-    // packet-paced probe/staleness checks; parked-port recovery itself is status-driven (Q5)
+    // through the reader's forwarding - the slots own the ports' listener seats);
+    // parked-port recovery itself is status-driven (Q5)
     reader.setExternalListener(this->thisPtr<InputPortNotificationsPtr>());
     auto thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>();
     reader.setOnDataAvailable(
@@ -243,9 +230,7 @@ void SumReaderFbImpl::createReaderLocked()
 
 void SumReaderFbImpl::refreshReaderConfigLocked()
 {
-    dataLossTimeoutSeconds = objPtr.getPropertyValue("DataLossTimeout");
     maxSyncDistanceSeconds = objPtr.getPropertyValue("MaxSynchronizationDistance");
-    recoveryRetryIntervalSeconds = objPtr.getPropertyValue("RecoveryRetryInterval");
     ignoreFaultyInputs = objPtr.getPropertyValue("IgnoreFaultyInputs");
 }
 
@@ -274,15 +259,11 @@ void SumReaderFbImpl::modeChanged()
 
 void SumReaderFbImpl::readerConfigChanged()
 {
-    // The sync distance and data-loss timeout are builder-only reader configuration: changing
-    // them rebuilds the reader. The recovery retry interval is FB-side probe pacing and needs
-    // no rebuild.
-    const auto previousDataLossTimeout = dataLossTimeoutSeconds;
+    // The sync distance is builder-only reader configuration, so changing it rebuilds the reader.
     const auto previousSyncDistance = maxSyncDistanceSeconds;
     refreshReaderConfigLocked();
 
-    if (reader.assigned() &&
-        (dataLossTimeoutSeconds != previousDataLossTimeout || maxSyncDistanceSeconds != previousSyncDistance))
+    if (reader.assigned() && (maxSyncDistanceSeconds != previousSyncDistance))
     {
         createReaderLocked();
         updateComponentStatusLocked();
@@ -311,10 +292,7 @@ void SumReaderFbImpl::onDataReceived()
 {
     // The reader drives everything through this one callback. It fires when a block is ready,
     // when an input has a returnable event (including an unused/parked input's recovery event,
-    // review Q5), and - since the reader's data-loss rework - when an input misses its packet
-    // deadline (DataLost). A stalled or never-delivering input therefore surfaces here as a
-    // status the read reports, so the FB needs no packet-received hook or liveness timer of its
-    // own: it reacts only to what the reader tells it.
+    // review Q5).
     auto lock = this->getAcquisitionLock2();
     processReaderLocked();
 }
@@ -381,16 +359,14 @@ void SumReaderFbImpl::processReaderLocked()
         if (readerErrored)
             return;
 
-        // Q5 recovery: a parked (unused) input whose per-input state reports Event fired
-        // this wakeup - probe it immediately (unpaced; this may be the last wakeup while
-        // every input is parked, and flapping is bounded by the event rate)
-        acted |= probeEventfulParkedLocked(status);
+        // Q5 recovery: a parked (unused) input whose per-input state reports Event has proven
+        // itself alive, so re-include it. Unpaced - this may be the last wakeup while every
+        // input is parked, and flapping is bounded by the event rate.
+        acted |= reincludeEventfulParkedLocked(status);
 
         if (!acted && count == 0)
             break;
     }
-
-    maybeProbeLocked();
 }
 
 void SumReaderFbImpl::emitSumLocked(const std::vector<double*>& buffers,
@@ -506,7 +482,6 @@ bool SumReaderFbImpl::handleStateLocked(const MultiReaderStatusPtr& status)
             // The per-input states name the failing inputs directly (the FB constructs the
             // reader from ports, so the input ids are the ports' global ids)
             bool acted = false;
-            std::unordered_set<std::string> affected;
             for (const auto& [inputId, stateValue] : status.getInputStates())
             {
                 const auto inputState = static_cast<InputState>(static_cast<Int>(stateValue));
@@ -522,9 +497,6 @@ bool SumReaderFbImpl::handleStateLocked(const MultiReaderStatusPtr& status)
                     case InputState::SynchronizationFailed:
                         reason = "cannot synchronize";
                         break;
-                    case InputState::DataLost:
-                        reason = "no data";
-                        break;
                     default:
                         continue;
                 }
@@ -537,19 +509,11 @@ bool SumReaderFbImpl::handleStateLocked(const MultiReaderStatusPtr& status)
                 if (port == connectedPorts.end() || !port->getConnection().assigned())
                     continue;
 
-                affected.insert(portId);
-                if (parkedPorts.find(portId) == parkedPorts.end() || portId == probingPortId)
+                if (parkedPorts.find(portId) == parkedPorts.end())
                 {
                     parkPortLocked(*port, reason);
                     acted = true;
                 }
-            }
-
-            // A pending probe not implicated in this failure has proven itself
-            if (!probingPortId.empty() && affected.find(probingPortId) == affected.end())
-            {
-                unparkLocked(probingPortId);
-                acted = true;
             }
 
             if (acted)
@@ -563,16 +527,9 @@ bool SumReaderFbImpl::handleStateLocked(const MultiReaderStatusPtr& status)
                 failedInputsMessage.clear();
                 updateComponentStatusLocked();
             }
-            // Synchronized: a probe that made it into a synchronized read has proven itself
-            if (!probingPortId.empty())
-            {
-                unparkLocked(probingPortId);
-                configureValueDescriptorLocked();
-                return true;
-            }
             return false;
         default:
-            // Preparing/Inactive/Event: nothing to park or probe here - be patient (Preparing
+            // Preparing/Inactive/Event: nothing to park here - be patient (Preparing
             // is never a reason to act), and events are handled by handleEventsLocked. But a
             // standing "inputs failing (not excluded)" report from IgnoreFaultyInputs=false is
             // now stale (the reader left InputsFailed), so clear it - otherwise it would
@@ -729,9 +686,6 @@ void SumReaderFbImpl::parkPortLocked(const InputPortPtr& port, const std::string
 
     auto& info = parkedPorts[portId];
     info.reason = reason;
-    info.since = std::chrono::steady_clock::now();
-    if (probingPortId == portId)
-        probingPortId.clear();
 
     rateModelDirty = true;
     LOG_D("Sum Reader FB: Parked input {} ({})", port.getLocalId(), reason)
@@ -741,8 +695,6 @@ void SumReaderFbImpl::parkPortLocked(const InputPortPtr& port, const std::string
 void SumReaderFbImpl::unparkLocked(const std::string& portId)
 {
     parkedPorts.erase(portId);
-    if (probingPortId == portId)
-        probingPortId.clear();
     rateModelDirty = true;
 
     const auto port = findPortByIdLocked(portId);
@@ -751,26 +703,12 @@ void SumReaderFbImpl::unparkLocked(const std::string& portId)
     updateComponentStatusLocked();
 }
 
-void SumReaderFbImpl::probePortLocked(const std::string& portId)
+bool SumReaderFbImpl::reincludeEventfulParkedLocked(const MultiReaderStatusPtr& status)
 {
-    const auto parked = parkedPorts.find(portId);
-    if (parked == parkedPorts.end())
-        return;
-
-    probingPortId = portId;
-    lastProbeTime = std::chrono::steady_clock::now();
-
-    // Re-testing = marking the input used again; the next status evaluation either clears it
-    // (recovered) or re-reports the failure (re-parked)
-    reader.setInputUsed(String(portId), true);
-    rateModelDirty = true;
-}
-
-bool SumReaderFbImpl::probeEventfulParkedLocked(const MultiReaderStatusPtr& status)
-{
-    if (readerErrored || !probingPortId.empty() || parkedPorts.empty())
+    if (readerErrored || parkedPorts.empty())
         return false;
 
+    bool acted = false;
     for (const auto& [inputId, stateValue] : status.getInputStates())
     {
         if (static_cast<InputState>(static_cast<Int>(stateValue)) != InputState::Event)
@@ -780,10 +718,15 @@ bool SumReaderFbImpl::probeEventfulParkedLocked(const MultiReaderStatusPtr& stat
         if (parkedPorts.find(portId) == parkedPorts.end())
             continue;
 
-        probePortLocked(portId);
-        return true;
+        // An event on a parked input is the one piece of evidence its deactivated port can still
+        // deliver, and it is exactly the corrective descriptor change the failure was waiting for.
+        // Re-include it outright rather than on trial: if it still does not work, the next status
+        // reports the failure again and parks it, which bounds flapping to the event rate.
+        unparkLocked(portId);
+        reader.setInputUsed(String(portId), true);
+        acted = true;
     }
-    return false;
+    return acted;
 }
 
 std::string SumReaderFbImpl::describeFailedInputsLocked(const MultiReaderStatusPtr& status) const
@@ -800,9 +743,6 @@ std::string SumReaderFbImpl::describeFailedInputsLocked(const MultiReaderStatusP
             case InputState::SynchronizationFailed:
                 reason = "cannot synchronize";
                 break;
-            case InputState::DataLost:
-                reason = "no data";
-                break;
             default:
                 continue;
         }
@@ -813,51 +753,6 @@ std::string SumReaderFbImpl::describeFailedInputsLocked(const MultiReaderStatusP
         result += fmt::format("{} ({})", port.assigned() ? port.getLocalId().toStdString() : StringPtr(inputId).toStdString(), reason);
     }
     return result;
-}
-
-void SumReaderFbImpl::maybeProbeLocked()
-{
-    if (readerErrored || recoveryRetryIntervalSeconds <= 0)
-        return;
-
-    const auto now = std::chrono::steady_clock::now();
-    const auto interval = std::chrono::duration<double>(recoveryRetryIntervalSeconds);
-
-    if (!probingPortId.empty())
-    {
-        // A probe normally resolves in handleStateLocked: Ok unparks it, InputsFailed
-        // re-parks it. A probe of a port whose producer has gone permanently silent resolves
-        // as neither - the reader sits in Preparing (WaitingForData) with the probed port
-        // used-but-empty, which blocks the healthy inputs from summing and grows their queues
-        // unbounded. Abandon such a stuck probe after one interval (re-park it) so the healthy
-        // inputs resume; a later cycle retries it, interval-paced.
-        if (now - lastProbeTime >= interval)
-        {
-            const auto port = findPortByIdLocked(probingPortId);
-            if (port.assigned())
-            {
-                parkPortLocked(port, "no data");
-                lastProbeTime = now;  // re-pace so the retry waits a full interval
-                configureValueDescriptorLocked();
-            }
-        }
-        return;
-    }
-
-    if (parkedPorts.empty())
-        return;
-    if (now - lastProbeTime < interval)
-        return;
-
-    // Periodic fallback: probe the oldest parked port, one at a time, so a bad port cannot
-    // repeatedly interrupt the healthy ones
-    auto oldest = parkedPorts.begin();
-    for (auto it = std::next(parkedPorts.begin()); it != parkedPorts.end(); ++it)
-    {
-        if (it->second.since < oldest->second.since)
-            oldest = it;
-    }
-    probePortLocked(oldest->first);
 }
 
 void SumReaderFbImpl::updateComponentStatusLocked()
@@ -902,9 +797,7 @@ void SumReaderFbImpl::updateComponentStatusLocked()
 
 bool SumReaderFbImpl::isActivePortLocked(const std::string& portId) const
 {
-    // A port under probe is marked used again - the reader delivers its samples, so the sum
-    // must include them even though the port stays in the parked set until confirmed
-    if (parkedPorts.find(portId) != parkedPorts.end() && portId != probingPortId)
+    if (parkedPorts.find(portId) != parkedPorts.end())
         return false;
     for (const auto& port : connectedPorts)
     {

@@ -29,8 +29,8 @@ BEGIN_NAMESPACE_OPENDAQ
 /*!
  * @brief Per-input condition of one multi reader input, keyed by the input id in
  * IMultiReaderStatus::getInputStates. The reader-level ReadStatus summarizes these:
- * it reports InputsFailed exactly when at least one used input is in Incompatible,
- * SynchronizationFailed or DataLost.
+ * it reports InputsFailed exactly when at least one used input is in Incompatible
+ * or SynchronizationFailed.
  *
  * The actionable reactions are per input: a failing input can be excluded via
  * setInputUsed(id, false), fixed upstream (reconnect/descriptor change), or - for
@@ -43,7 +43,6 @@ enum class InputState : EnumType
     Event,                  ///< Unconsumed event(s) on this input, used or unused alike
     Incompatible,           ///< Descriptor or cross-input validation failed (recoverable on new descriptors)
     SynchronizationFailed,  ///< Synchronization distance or common-tick failure
-    DataLost,               ///< Missed its packet deadline
     Unused                  ///< Excluded from reading via setInputUsed(id, false)
 };
 

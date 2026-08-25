@@ -5,7 +5,7 @@
 
 ## 1. Purpose
 
-The existing `RefFBModuleSumReader` function block (`SumReaderFbImpl`) becomes the reference consumer of the reworked multi reader: it exercises every major new capability (modes/rates, resampling with main-input selection, state-machine-driven recovery, per-input diagnostics) and doubles as living usage documentation. It also validates the rework end-to-end — a function block that can keep summing through descriptor changes, data loss, sync failures, and reconnects, using only the public API, is the acceptance test for "recovery must be very clear."
+The existing `RefFBModuleSumReader` function block (`SumReaderFbImpl`) becomes the reference consumer of the reworked multi reader: it exercises every major new capability (modes/rates, resampling with main-input selection, state-machine-driven recovery, per-input diagnostics) and doubles as living usage documentation. It also validates the rework end-to-end — a function block that can keep summing through descriptor changes, sync failures, and reconnects, using only the public API, is the acceptance test for "recovery must be very clear."
 
 ### Current state (what exists)
 
@@ -53,7 +53,6 @@ When a read/status reports one of the recoverable per-input failure states, the 
 |---|---|---|
 | `Incompatible` | inputs in the affected set (bad/unconvertible descriptors, rate policy violation in EqualRates mode) | "incompatible: <details from getStateMessage>" |
 | `SynchronizationFailed` | inputs that failed against the start (span exceeded, no common tick) | "cannot synchronize" |
-| `DataLost` | inputs past the packet deadline | "no data" |
 
 The FB keeps a `parkedPorts` map (port global id → reason + timestamp). Slot indices from the status map to ports via the reader's construction order (`IReaderConfig::getInputPorts`).
 
@@ -132,7 +131,7 @@ All tests run with `ReaderNotificationMode` = Scheduler unless noted. "Parked" =
 | WarningMessageContents | Two ports parked for different reasons → Warning message names both ports with both reasons |
 | ProbeDoesNotFlap | Persistently bad port with `RecoveryRetryInterval=0.2s` → healthy inputs' output stream stays gap-free apart from bounded resync points; probe cadence respected |
 
-Coverage cross-check: every FB-visible reader state from spec §6.1 appears (`Incompatible`, `SynchronizationFailed`, `DataLost`, `EventPending` via descriptor/gap tests, `Error`, `Synchronized`, `WaitingForConnections` via the no-signals Warning), and all three modes exercise their distinct read semantics with exact-value assertions.
+Coverage cross-check: every FB-visible reader state from spec §6.1 appears (`Incompatible`, `SynchronizationFailed`, `EventPending` via descriptor/gap tests, `Error`, `Synchronized`, `WaitingForConnections` via the no-signals Warning), and all three modes exercise their distinct read semantics with exact-value assertions.
 
 ## 6. Out of scope
 

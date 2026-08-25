@@ -42,7 +42,6 @@ enum class ReaderState
     Synchronized,           ///< Aligned blocks readable
     EventPending,           ///< Event(s) must be returned before data
     SynchronizationFailed,  ///< Span, representability or common-tick failure
-    DataLost,               ///< A used input missed its packet deadline
     Error                   ///< Internal invariant violated or reader disposed; not recoverable
 };
 
@@ -77,8 +76,7 @@ enum class FaultType : EnumType
     EventPending,
     Incompatible,
     NotAligned,
-    SynchronizationFailed,
-    DataLost
+    SynchronizationFailed
 };
 
 constexpr bool needConsumerInteraction(FaultType t)
@@ -93,7 +91,6 @@ constexpr bool needConsumerInteraction(FaultType t)
         return false;
     case FaultType::Incompatible:
     case FaultType::SynchronizationFailed:
-    case FaultType::DataLost:
         return true;
     default:
         return true;

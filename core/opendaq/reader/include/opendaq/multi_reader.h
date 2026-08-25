@@ -209,10 +209,6 @@ DECLARE_OPENDAQ_INTERFACE(IMultiReader, ISampleReader)
      * @param[out] id The selected main input id; null when the default (first used input) applies.
      */
     virtual ErrCode INTERFACE_FUNC getMainInput(IString** id) = 0;
-
-    // The maximum synchronization distance and the data-loss timeout are synchronization-defining
-    // configuration and exist only on IMultiReaderBuilder; changing them at runtime means
-    // rebuilding the reader (the documented dispose-and-rebuild consumer pattern).
 };
 
 /*!@}*/

@@ -64,7 +64,7 @@ Group the substates by behaviour, not by which rung produced them:
 | `ErrorState` | `Error` | every operation fails; terminal, latched |
 | `InactiveState` | `Inactive` | no data flow; events still adopted and surfaced; no data-loss monitoring |
 | `EstablishingState` | `WaitingForConnections`, `WaitingForDescriptors`, `WaitingForData`, `Synchronizing` | nothing readable yet; every packet forces a reassessment; the gate opens on the first sample |
-| `InputsFailedState` | `Incompatible`, `SynchronizationFailed`, `DataLost` | persistent condition naming its inputs, needs consumer action; one latched wake, not re-latched while unchanged |
+| `InputsFailedState` | `Incompatible`, `SynchronizationFailed` | persistent condition naming its inputs, needs consumer action; one latched wake, not re-latched while unchanged |
 | `ReadyState` | `Synchronized` | aligned blocks readable; the only state with a data-plane fast path and with producers self-gating |
 
 That is `ReadStatus` (`Fail`, `Inactive`, `Preparing`, `InputsFailed`, `Ok`) — the public contract
@@ -158,11 +158,8 @@ silently. Each is covered by `test_multi_reader_state_transitions.cpp`; keep it 
    (no-scheduler) executor would re-enter `onCoalescedEvaluation` and recursive-lock.
 7. **The callback gate is independent of the state.** `onDataAvailable` can legitimately fire while the
    state is stale; the machine must not become a precondition for the gate.
-8. **`DataLost` is in-band**: an input is lost once it has *less than one aligned block* buffered, not
-   once it is empty. Gating on empty stalls the reader in `Synchronized` forever when a divider differs
-   from `blockLcm`.
-9. **`EventPending` and `DataLost` always clear the synchronization**, on every path to them.
-10. **`ReadyState` implies `commonStart != nullptr`**, which is what makes the fast path and the
+8. **`EventPending` always clears the synchronization**, on every path to them.
+9. **`ReadyState` implies `commonStart != nullptr`**, which is what makes the fast path and the
     producer gate's steady policy sound.
 
 Two facts worth knowing before writing `reassess`:

@@ -22,7 +22,6 @@ set(TEST_SOURCES test_factories.cpp
                  test_callback_gate.cpp
                  test_notification_coordinator.cpp
                  test_read_coordinator.cpp
-                 test_data_loss_monitor.cpp
                  ../src/typed_reading_utils.cpp
                  ../src/multi_reader/queue_reader.cpp
                  ../src/multi_reader/input.cpp
@@ -31,7 +30,6 @@ set(TEST_SOURCES test_factories.cpp
                  ../src/multi_reader/read_coordinator.cpp
                  ../src/multi_reader/state_context.cpp
                  ../src/multi_reader/state_machine.cpp
-                 ../src/multi_reader/data_loss_monitor.cpp
 )
 
 opendaq_prepare_test_runner(TEST_APP FOR ${MODULE_NAME}

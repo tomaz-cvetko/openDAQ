@@ -99,13 +99,12 @@ directly; it is summarized into the public `ReadStatus` returned from a read.
 | `EventPending` | Event(s) must be returned before any more data | `Event` |
 | `Incompatible` | Local or cross-input validation failed (recoverable on new descriptors) | `InputsFailed` |
 | `SynchronizationFailed` | Span / representability / common-tick alignment failure | `InputsFailed` |
-| `DataLost` | A used input missed its packet deadline | `InputsFailed` |
 | `Error` | Internal invariant violated or reader disposed — **not** recoverable | `Fail` |
 
 Notes:
 - `Synchronizing` and the three `Waiting*` states all read out as `Preparing` — "nothing is wrong,
   no data yet."
-- `Incompatible`, `SynchronizationFailed`, `DataLost` are **recoverable**: the reader keeps running,
+- `Incompatible`, `SynchronizationFailed` are **recoverable**: the reader keeps running,
   buffered pre-failure data stays readable, and recovery happens per input (a new descriptor, a new
   packet, or excluding the offending input). Only `Error` is terminal.
 - The full state evaluation is `evaluateStateLocked` (see §8); it is a top-to-bottom ladder that
@@ -124,7 +123,6 @@ Notes:
 | `Event` | Unconsumed event(s) on this input (used or unused) |
 | `Incompatible` | Descriptor or cross-input validation failed (recoverable on new descriptors) |
 | `SynchronizationFailed` | Synchronization distance or common-tick failure |
-| `DataLost` | Missed its packet deadline |
 | `Unused` | Excluded from reading via `setInputUsed(id, false)` |
 
 The per-input states are the actionable detail behind an `InputsFailed`/`Event` read status: a
@@ -146,7 +144,6 @@ The facade owns one instance of each component and is the only thing that holds 
 | **`ReadCoordinator`** | `multi_reader/read_coordinator.*` | Availability, planning, and committing a read/skip under one set of alignment rules. Produces a `ReadPlan` and executes it across all inputs; a partial commit is impossible by construction. |
 | **`NotificationCoordinator`** | `multi_reader/notification_coordinator.*` | Coalesces producer wake-ups into at most one scheduled evaluation, and owns the shared `CallbackGate`. |
 | **`CallbackGate` / `SlotGateFlags`** | `multi_reader/callback_gate.h` | Lock-free gate state shared between the owner and its producer-side slots: per-slot ready/event flags (packed atomic words) feeding shared counters, an owner-maintained used count, a one-shot state-change latch, and the owner-pass epoch. Producers query `isSatisfied()` and raise ready flags directly on the producer thread. |
-| **`DataLossMonitor`** | `multi_reader/data_loss_monitor.*` | Per-input packet deadlines. Its timer thread requests an evaluation when a deadline is crossed; the facade decides when a crossed deadline becomes the `DataLost` state. |
 
 The facade constructor wires these together; naming convention: a method suffixed `...Locked`
 requires the caller to already hold `mutex`.
@@ -346,14 +343,7 @@ The producer cannot read the adopted queue, so the owner has to hand it the adop
 (the same set of passes a `PassGuard` brackets). Miss one and the slot keeps answering
 `hasDataToRead()` from the pre-drain basis.
 
-### 9.5 Data loss (in-band)
-
-Loss is reported **in band**: buffered pre-loss data stays readable (the producer went silent *after*
-producing it). A crossed deadline only becomes `DataLost` once the affected input can no longer
-contribute a whole block. The `DataLossMonitor`'s timer requests an evaluation on a deadline; the
-facade re-checks on each evaluation while a loss is outstanding.
-
-### 9.6 Availability cache
+### 9.5 Availability cache
 
 The synchronized fast pass publishes the per-slot availability and their aggregate minimum. The read
 path reuses this to plan and to lower readiness by subtraction without walking every input again, and
@@ -362,7 +352,7 @@ non-escalating synchronized fast pass and the next thing that runs: `evaluateSta
 funnel for every full evaluation) clears it, and a consuming read invalidates it. Any consumer falls
 back to a direct walk when it is not valid, so correctness never depends on the cache.
 
-### 9.7 Status caching
+### 9.6 Status caching
 
 An event-less status is re-issued while its visible content is unchanged; any content change (or any
 event) creates a new status object. The offset is deliberately not part of the content fingerprint —

@@ -18,8 +18,6 @@
 >   slots are drained and only events (leading or buried: `hasQueuedEventPackets`) and expired
 >   deadlines escalate to the full `evaluateStateLocked`. The 13-step evaluation remains the
 >   transition handler for mutators and establishment states.
-> - **Data loss is in-band (§2.6):** the deadline no longer invalidates while the lost input has
->   buffered data; `DataLost` surfaces at the first evaluation after its queue drains.
 > - **Unused inputs (C12/Q5):** their events are drained (`drainUnusedSlotsLocked`), reported as
 >   `InputState::Event`, and fire the callback — the gate is `anyEvent() || allUsedReady()`.
 > - **Recovery of failing producers:** `exposeBuriedEventsLocked` drops a failed input's stale
@@ -70,7 +68,6 @@
 | `SynchronizationManager` | the `CommonModel` (common domain, `commonSampleRate`, dividers, `blockLcm`, main position) and the alignment algorithm (`synchronize()`); `commonStart` | reading data; deciding when to re-run; the facade's state enum |
 | `ReadCoordinator` | availability (`getAvailableCount`), read planning (`createPlan`), commit/skip across all used inputs, leftover-segment discard | state, alignment, notification |
 | `NotificationCoordinator` | coalescing packet notifications into one scheduler task; per-slot `used`/`ready`/`event` masks; the callback gate (`shouldInvokeCallback` = `anyUsedEvent() || allUsedReady()`) | reading; state; it never touches queues |
-| `DataLossMonitor` | per-slot arming and deadlines; the waiter thread (spawned only when callback + real clock + timeout > 0); injectable test clock | deciding what a missed deadline *means* (the facade maps it to `DataLost`) |
 
 Declaration order in `MultiReaderImpl` matters: `notificationCoordinator` and `dataLossMonitor` are
 declared **last** so a constructor throw destroys them first — no callback can fire into a
@@ -86,7 +83,6 @@ half-destroyed facade.
 | `include/opendaq/multi_reader/synchronization_manager.h`, `src/multi_reader/synchronization_manager.cpp` | `CommonModel`, `SyncSetupIssue`, `SyncOutcome`, alignment |
 | `include/opendaq/multi_reader/read_coordinator.h`, `src/multi_reader/read_coordinator.cpp` | `ReadPlan`, `CommitResult`, block math |
 | `include/opendaq/multi_reader/notification_coordinator.h`, `src/multi_reader/notification_coordinator.cpp` | task coalescing, masks, gate |
-| `include/opendaq/multi_reader/data_loss_monitor.h`, `src/multi_reader/data_loss_monitor.cpp` | deadlines, waiter thread |
 
 All six internals live in the nested `daq::multi_reader` namespace (C13): the former `InputSlot`
 is now `multi_reader::Input` (`IInputSlotListener` → `multi_reader::IInputListener`), and the
@@ -136,8 +132,8 @@ paths can clash with future public API.
 ### States (`MultiReaderState`, public today — under review for compaction)
 
 `Inactive`, `WaitingForConnections`, `WaitingForDescriptors`, `Incompatible`, `WaitingForData`,
-`Synchronizing`, `Synchronized`, `EventPending`, `SynchronizationFailed`, `DataLost`, `Error`.
-`getValid()` is derived: `Incompatible`, `SynchronizationFailed`, `DataLost`, `Error` → invalid
+`Synchronizing`, `Synchronized`, `EventPending`, `SynchronizationFailed`, `Error`.
+`getValid()` is derived: `Incompatible`, `SynchronizationFailed`, `Error` → invalid
 stream. Only `Error` is unrecoverable (invariant: `invalid == true` ⇔ `Error`).
 
 ### `evaluateStateLocked()` — the (re)derivation ladder
@@ -153,7 +149,6 @@ The state is currently **re-derived from scratch** on every evaluation, in a fix
 | 4/5 | pending events? handshake-in-flight? | `hasPendingEvents` per slot; handshake rule: a connected used input with *neither* descriptors *nor* events defers `EventPending` (falls through to step 6) so blocked reads and the callback see every input's initial event at once | clear sync; `EventPending` (opportunistic model build first so `getCommonSampleRate` etc. work right after construction) |
 | 6 | both descriptors on every used input? | descriptor getters per slot; then `updateMainDescriptorsLocked()` (refresh cached main value/domain descriptors) | `WaitingForDescriptors` |
 | 7 | local validity (`QueueReader::isValid`) | per slot | `Incompatible` (affected inputs listed) |
-| 9 | data-loss deadlines | `DataLossMonitor::lostSlots()` (own lock) — checked **before** alignment so a stalled input surfaces even while synchronized | `DataLost` |
 | — | already synchronized? (`commonStart != nullptr`) | short-circuits 8/10/11/12 | stays `Synchronized` |
 | 8 | cross-input model | `SynchronizationManager::buildCommonModel` (rates, dividers, blockLcm, rational-GCD resolution, overflow guards) | `Incompatible` |
 | 10 | ≥1 sample on every used input | `getAvailableSamples` per slot | `WaitingForData` |
@@ -323,7 +318,7 @@ Later, on a scheduler worker:
  └─ wrapHandler(callback)                     // dataAvailable, OUTSIDE the lock
 ```
 
-Important gate property: a used input with **no data** (dead stream, `DataLost`, probe of a dead
+Important gate property: a used input with **no data** (dead stream, probe of a dead
 input) keeps `allUsedReady()` false — the dataAvailable callback **never fires for stuck states**.
 Consumers observe those either by polling reads or from packet activity on healthy inputs (the sum
 FB's staleness check). This is a deliberate but subtle contract; the status/state rework revisits
@@ -414,25 +409,7 @@ Returns 0 in any state but `Synchronized`.
 *Not involved in reads:* `DataLossMonitor` beyond the ladder's step-9 query; producers (the read
 never blocks them — it holds `mutex`, they don't take it).
 
-### 5.10 Data-loss timeout **[P, W, S]**
-
-- Arming: `onPacket(slot)` **[P]** arms/re-arms `deadline = now + timeout` iff the slot is
-  `monitored` && timeout > 0. Monitored is maintained by the facade = used ∧ connected ∧ reader
-  active (refreshed in the ladder; disarmed immediately on disconnect/unused/inactive).
-  First packet arms; silence afterwards trips.
-- The **waiter thread** exists only when a deadline callback is set, the real clock is used, and
-  timeout > 0 (`ensureWaiterLocked`; the injectable test clock disables it — loop condition
-  `!stopping && useRealClock`). It sleeps until the earliest deadline, re-checks after every wake
-  (a `wait_until` timeout on an already-expired deadline still re-validates), and fires
-  `deadlineCallback` **[W]** → `requestEvaluation()` + condition wake — deadlines enter the same
-  coalesced evaluation path as packets.
-- The coalesced evaluation **[S]** hits ladder step 9: `lostSlots()` non-empty →
-  `invalidateSynchronizationLocked()` + state `DataLost` with the late inputs as affected.
-- `setTimeout` clears all arming (both directions); `resize` drops it; recovery is per input — its
-  next packet re-arms and the normal ladder resynchronizes.
-- Reminder: `DataLost` does **not** fire the dataAvailable callback (gate; §5.6).
-
-### 5.11 Unused inputs (`setInputUsed(id, false/true)`) — current semantics **[A]**
+### 5.10 Unused inputs (`setInputUsed(id, false/true)`) — current semantics **[A]**
 
 Marking unused: `slot->setUsed(false)`, coordinator mask cleared, monitor disarmed,
 **`slot->setPortActive(false)`** — the *port* is deactivated, so the connection **drops data
@@ -454,7 +431,7 @@ Terminology note (review item): *active/inactive* is reader- and port-level (`se
 *used/unused* is input-participation level (`setInputUsed`); the implementation reuses port
 deactivation as the unused mechanism, which is why the terms blur in places.
 
-### 5.12 Reader deactivation (`setActive(false)` / `(true)`) **[A]**
+### 5.11 Reader deactivation (`setActive(false)` / `(true)`) **[A]**
 
 Deactivation: ports of used slots deactivated, sync invalidated, readiness cleared, and
 `QueueReader::dropForInactive()` per slot — queued data/gaps dropped, descriptor changes kept.
@@ -463,7 +440,7 @@ event bits, so descriptor events surface through reads (`EventPending`) and the 
 inactive; plain inactivity reports `Inactive` (reads: `Ok`, count 0). Reactivation restores port
 activity and re-evaluates (full resync).
 
-### 5.13 Config changes **[A]**
+### 5.12 Config changes **[A]**
 
 `setMainInput` (unknown id → `ERR_NOTFOUND`; unused input → `ERR_INVALIDPARAMETER`; empty clears to
 automatic = first used input), `setMaxSynchronizationDistance` / `setDataLossTimeout` (null →

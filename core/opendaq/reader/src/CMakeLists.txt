@@ -137,7 +137,6 @@ function(create_component_source_groups_${BASE_NAME})
         ${SDK_HEADERS_DIR}/multi_reader_builder_impl.h
         ${SDK_HEADERS_DIR}/multi_reader.h
         ${SDK_HEADERS_DIR}/multi_reader/queue_reader.h
-        ${SDK_HEADERS_DIR}/multi_reader/data_loss_monitor.h
         ${SDK_HEADERS_DIR}/multi_reader/input.h
         ${SDK_HEADERS_DIR}/multi_reader/synchronization_manager.h
         ${SDK_HEADERS_DIR}/multi_reader/callback_gate.h
@@ -154,7 +153,6 @@ function(create_component_source_groups_${BASE_NAME})
         ${SDK_SRC_DIR}/multi_reader_builder_impl.cpp
         ${SDK_SRC_DIR}/multi_reader_status_builder_impl.cpp
         ${SDK_SRC_DIR}/multi_reader/queue_reader.cpp
-        ${SDK_SRC_DIR}/multi_reader/data_loss_monitor.cpp
         ${SDK_SRC_DIR}/multi_reader/input.cpp
         ${SDK_SRC_DIR}/multi_reader/synchronization_manager.cpp
         ${SDK_SRC_DIR}/multi_reader/notification_coordinator.cpp
@@ -189,7 +187,6 @@ set(SRC_PrivateHeaders_Component
     multi_reader_builder_impl.h
     multi_reader_status_builder_impl.h
     multi_reader/queue_reader.h
-    multi_reader/data_loss_monitor.h
     multi_reader/input.h
     multi_reader/synchronization_manager.h
     multi_reader/callback_gate.h
@@ -220,7 +217,6 @@ set(SRC_Cpp_Component
     multi_reader_builder_impl.cpp
     multi_reader_status_builder_impl.cpp
     multi_reader/queue_reader.cpp
-    multi_reader/data_loss_monitor.cpp
     multi_reader/input.cpp
     multi_reader/synchronization_manager.cpp
     multi_reader/notification_coordinator.cpp

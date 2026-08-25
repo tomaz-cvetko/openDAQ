@@ -35,7 +35,7 @@ The structural root of the facade's complexity is that it runs **three passes ov
 | `refreshDataPlaneLocked` | `multi_reader_impl.cpp:540` | 5 | ~22 | Per-slot fast pass, two escalation modes, availability cache |
 | `readNative` | `queue_reader.cpp:560` | 3 | ~21 | Per-block copy loop; readMode switch; dual function-pointer dispatch; sub-block cursor repair |
 
-By contrast, **ReadCoordinator** (`commit`/`skip`/`createPlan`, branch counts 3–6) and the three leaf helpers (Input, NotificationCoordinator, DataLossMonitor) are intentionally near-trivial — their value is in threading contracts, not control flow.
+By contrast, **ReadCoordinator** (`commit`/`skip`/`createPlan`, branch counts 3–6) and the two leaf helpers (Input, NotificationCoordinator) are intentionally near-trivial — their value is in threading contracts, not control flow.
 
 ### 1.3 The single most complex path
 
@@ -45,7 +45,6 @@ By contrast, **ReadCoordinator** (`commit`/`skip`/`createPlan`, branch counts 3�
 
 | Path | Entry | Depth | Indirect hops | Character |
 |---|---|--:|--:|---|
-| **Data-loss escalation** | `data_loss_monitor.cpp:231` (`waiterLoop`) | 15 | 7 | Waiter thread → scheduler worker; ends at `setStateLocked(DataLost)` |
 | **NOTIFY → onDataAvailable** | `input.cpp:64` (`packetReceived`) | 14 | **8 (most)** | Producer thread → scheduler worker → user callback |
 | **Sync establishment** | `multi_reader_impl.cpp:678` (`evaluateStateLocked`) | 12–13 | **0** | Entirely static dispatch down the spine |
 | **Synchronized READ** | `multi_reader_impl.cpp:1639` (`readWithDomain`) | 11 | 3 | Deepest leaf is signal-layer implicit-domain fill, not the reader |

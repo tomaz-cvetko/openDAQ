@@ -268,18 +268,6 @@ DECLARE_OPENDAQ_INTERFACE(IMultiReaderBuilder, IBaseObject)
      * @brief Gets the maximum synchronization distance in seconds; zero when disabled.
      */
     virtual ErrCode INTERFACE_FUNC getMaxSynchronizationDistance(IRatio** distance) = 0;
-
-    // [returnSelf]
-    /*!
-     * @brief Sets the per-input packet-liveness deadline in seconds. Zero disables monitoring (default).
-     * @param timeout Deadline in seconds; must not be negative.
-     */
-    virtual ErrCode INTERFACE_FUNC setDataLossTimeout(IRatio* timeout) = 0;
-
-    /*!
-     * @brief Gets the data-loss timeout in seconds; zero when disabled.
-     */
-    virtual ErrCode INTERFACE_FUNC getDataLossTimeout(IRatio** timeout) = 0;
 };
 
 /*!@}*/

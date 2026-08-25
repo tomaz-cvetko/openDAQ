@@ -80,8 +80,7 @@ The big phase. `MultiReaderImpl` keeps its public class/factories; internals are
 |---|---|---|
 | 4.1 | Builder + reader: `setMainInput`/`getMainInput` (input global id; runtime change invalidates sync), `setMaxSynchronizationDistance`, `setDataLossTimeout` (+ getters). RTGen + bindings. | `multi_reader.h`, `multi_reader_builder.h`, `multi_reader_builder_impl.*`, `multi_reader_impl.*` |
 | 4.2 | `SynchronizationManager`: enforce distance threshold with per-input diagnostics (uses Phase 1.1 absolute times); `NoCommonTick` iteration bound (spec §5.7). | `synchronization_manager.cpp` |
-| 4.3 | `data_loss_monitor.h/.cpp` (spec §3.6): injectable clock for testability; scheduler-armed deadline entering `evaluateState`; `DataLost` state with lost-input set; recovery on packet. | new files, `multi_reader_impl.cpp` |
-| 4.4 | Deprecate `tickOffsetTolerance` (value ignored + warning log; builder methods kept). | `multi_reader_impl.cpp` |
+| 4.3 | Deprecate `tickOffsetTolerance` (value ignored + warning log; builder methods kept). | `multi_reader_impl.cpp` |
 
 ## Phase 5 — Resampling (spec §8.3)
 

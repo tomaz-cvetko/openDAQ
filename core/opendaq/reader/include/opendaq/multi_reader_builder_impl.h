@@ -73,9 +73,6 @@ public:
     ErrCode INTERFACE_FUNC setMaxSynchronizationDistance(IRatio* distance) override;
     ErrCode INTERFACE_FUNC getMaxSynchronizationDistance(IRatio** distance) override;
 
-    ErrCode INTERFACE_FUNC setDataLossTimeout(IRatio* timeout) override;
-    ErrCode INTERFACE_FUNC getDataLossTimeout(IRatio** timeout) override;
-
 private:
     ListPtr<IComponent> sources;
     SampleType valueReadType;
@@ -91,7 +88,6 @@ private:
     ListPtr<PacketReadyNotification> notificationMethodsList;
     StringPtr mainInputId;
     RatioPtr maxSynchronizationDistance;
-    RatioPtr dataLossTimeout;
     ContextPtr context;
 };
 

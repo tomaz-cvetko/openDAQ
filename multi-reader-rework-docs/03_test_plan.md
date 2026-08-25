@@ -125,17 +125,6 @@ Structure: **Part A** — edge-case catalog (IDs referenced everywhere else). **
 | TH-6 | Blocked timeout read woken by data; woken by event |
 | TH-7 | Race-free coalescing loop: pending bit set during task processing triggers re-run |
 
-### DL — Data loss (spec §3.6)
-
-| ID | Edge case |
-|---|---|
-| DL-1 | Deadline fires with no packet arriving at all (scheduler-armed, not read-triggered) |
-| DL-2 | Lost set lists only stale inputs; healthy inputs excluded |
-| DL-3 | Next packet from a lost input clears only that input; state exits `DataLost` when the set empties |
-| DL-4 | `dataLossTimeout=0` disables monitoring (default) |
-| DL-5 | Inactive reader / unused input / disconnected input not monitored |
-| DL-6 | Monitoring arms only after the first packet post connect/activate |
-
 ### RE — Resampling (spec §8.3)
 
 | ID | Edge case |
@@ -176,7 +165,7 @@ Structure: **Part A** — edge-case catalog (IDs referenced everywhere else). **
 | ERR-1 | Null out-parameters → `OPENDAQ_ERR_ARGUMENT_NULL` on every getter and read method (sweep) |
 | ERR-2 | `read`/`readWithDomain` with `*count != 0` and null `samples`/`domain` → `ERR_ARGUMENT_NULL`; `*count == 0` with nulls succeeds (zero-count read) |
 | ERR-3 | `0 < *count < minReadCount` → `ERR_INVALIDPARAMETER`; `*count == minReadCount` succeeds (boundary) |
-| ERR-4 | Stream conditions never produce error codes: unsynchronized / `Incompatible` / `EventPending` / `DataLost` reads all return success-class with the condition in the status |
+| ERR-4 | Stream conditions never produce error codes: unsynchronized / `Incompatible` / `EventPending` reads all return success-class with the condition in the status |
 | ERR-5 | `getOffset`, `getTickResolution`, `getOrigin` → `OPENDAQ_IGNORED` (success-class) before the common model / synchronization exists |
 | ERR-6 | Unknown-id asymmetry retained: `removeInput` → `OPENDAQ_NOTFOUND` (success-class); `setInputUsed`/`getInputUsed` → `OPENDAQ_ERR_NOTFOUND`; `setMainInput` → `ERR_NOTFOUND` |
 | ERR-7 | `addInput`: duplicate global id → `ERR_DUPLICATEITEM`; wrong component type / mixed signals+ports → `ERR_INVALIDPARAMETER` |
@@ -321,17 +310,6 @@ Suites: `QueueReaderTest` (unit), `SyncManagerTest` (unit, new), `ReadCoordinato
 | DisposeDuringBlockedRead | Dispose while a timeout read waits → returns, no hang/crash | LC-9 |
 | CoalescingRaceRerun | Pending bit set during task processing → task re-runs (white-box or stress) | TH-7 |
 
-### B.6 DataLossTest (new suite, Phase 4)
-
-| Test name | Description | Edge cases |
-|---|---|---|
-| DeadlineFiresWithoutPackets | Virtual clock passes deadline, no packet → DataLost | DL-1 |
-| LostSetOnlyStaleInputs | One stale, one healthy → only stale listed | DL-2 |
-| RecoveryOnNextPacket | Packet on stale input clears it; state exits DataLost | DL-3 |
-| ZeroTimeoutDisables | Default 0 → never DataLost | DL-4 |
-| InactiveUnusedNotMonitored | Inactive reader / unused input never trip | DL-5 |
-| ArmsAfterFirstPacketOnly | No packets since connect → not armed, no false DataLost | DL-6 |
-
 ### B.7 MultiReaderResamplingTest (new suite, Phase 5)
 
 | Test name | Description | Edge cases |
@@ -371,7 +349,7 @@ Suites: `QueueReaderTest` (unit), `SyncManagerTest` (unit, new), `ReadCoordinato
 | NullOutParamSweep | Every getter/read method with a null out-pointer returns ERR_ARGUMENT_NULL | ERR-1 |
 | ReadNullBuffersRules | Null samples/domain with nonzero count error; zero-count read with nulls succeeds | ERR-2 |
 | MinReadCountBoundary | count = minReadCount−1 errors; count = minReadCount succeeds | ERR-3 |
-| StreamConditionsNeverErrorCodes | Drive unsynchronized/Incompatible/EventPending/DataLost; every read returns success-class + status | ERR-4 |
+| StreamConditionsNeverErrorCodes | Drive unsynchronized/Incompatible/EventPending; every read returns success-class + status | ERR-4 |
 | IgnoredBeforeModelEstablished | getOffset/getTickResolution/getOrigin return OPENDAQ_IGNORED + null/default before sync/model | ERR-5 |
 | UnknownIdReturnCodes | removeInput vs setInputUsed vs setMainInput return values on unknown id per contract | ERR-6 |
 | AddInputDuplicateAndWrongType | Duplicate id → ERR_DUPLICATEITEM; property object → ERR_INVALIDPARAMETER; port into signal-based reader → ERR_INVALIDPARAMETER | ERR-7 |

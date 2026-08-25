@@ -255,7 +255,7 @@ private:
      * Lifetime: set only on the NeedMoreData exit of synchronize(); consumed when the target is
      * reached (moved into model.commonStart); dropped by everything that can move the grid or the
      * data underneath it - invalidateModel (descriptor change / model rebuild), clearSynchronization
-     * (disconnect, used-set change, pending event, data loss, config change), an overshoot, or a
+     * (disconnect, used-set change, pending event, config change), an overshoot, or a
      * reached value the grid did not predict.
      */
     std::unique_ptr<DomainValue> pendingCandidate;

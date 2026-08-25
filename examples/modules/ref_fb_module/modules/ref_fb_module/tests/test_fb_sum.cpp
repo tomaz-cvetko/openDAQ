@@ -521,7 +521,6 @@ TEST_F(SumTest, IgnoreFaultyInputsDisabledReportsWithoutParking)
 
 TEST_F(SumTest, EqualRatesParkedRecoversOnDescriptorFix)
 {
-    fb.setPropertyValue("RecoveryRetryInterval", 0.2);
 
     auto s1 = makeSignal("s1", 1000, 1);
     auto sBad = makeSignal("sBad", 1000, 2);  // 500 Hz -> parked
@@ -534,8 +533,8 @@ TEST_F(SumTest, EqualRatesParkedRecoversOnDescriptorFix)
     ASSERT_TRUE(waitForStatusMessageContains("SumPort_2"));
     ASSERT_TRUE(waitForSumFactor(reader, 1.0));
 
-    // Fix the parked input's rate; the descriptor event reaches the function block through
-    // the reader's external listener and triggers a probe
+    // Fix the parked input's rate; the corrective descriptor arrives as an event on the parked
+    // input, which is the evidence the FB re-includes it on
     sBad.domainDescriptor = makeDomainDescriptor(1000, 1);
     sBad.delta = 1;
     sBad.nextTick = s1.nextTick;
@@ -558,7 +557,6 @@ TEST_F(SumTest, EqualRatesParkedRecoversOnDescriptorFix)
 
 TEST_F(SumTest, IncompatibleDescriptorParked)
 {
-    fb.setPropertyValue("RecoveryRetryInterval", 0.2);
 
     auto s1 = makeSignal("s1", 1000, 1);
     auto sBad = makeSignal("sBad", 1000, 1);
@@ -594,52 +592,9 @@ TEST_F(SumTest, IncompatibleDescriptorParked)
     ASSERT_TRUE(waitForSumFactor(reader, 2.0));
 }
 
-TEST_F(SumTest, DataLossParkedAndRecovers)
-{
-    fb.setPropertyValue("DataLossTimeout", 0.2);
-    fb.setPropertyValue("RecoveryRetryInterval", 0.2);
-
-    auto s1 = makeSignal("s1", 1000, 1);
-    auto s2 = makeSignal("s2", 1000, 1);
-    fb.getInputPorts()[0].connect(s1.value);
-    fb.getInputPorts()[1].connect(s2.value);
-
-    auto reader = createSumReader();
-    sendRamp(s1, 50);
-    sendRamp(s2, 50);
-    ASSERT_TRUE(waitForSumFactor(reader, 2.0));
-
-    // s2 stops sending; s1 keeps the pipeline alive until the deadline parks s2
-    const bool parked = waitFor(
-        [&]
-        {
-            sendRamp(s1, 10);
-            return getStatusMessage().find("no data") != std::string::npos;
-        });
-    ASSERT_TRUE(parked);
-    ASSERT_TRUE(waitForStatusMessageContains("SumPort_2"));
-    ASSERT_TRUE(waitForSumFactor(reader, 1.0));
-
-    // s2 resumes near the live position; the periodic probe re-enables it
-    s2.nextTick = s1.nextTick;
-    const bool recovered = waitFor(
-        [&]
-        {
-            sendRamp(s1, 10);
-            sendRamp(s2, 10);
-            return getStatus() == ComponentStatus::Ok;
-        });
-    ASSERT_TRUE(recovered);
-
-    sendRamp(s1, 50);
-    sendRamp(s2, 50);
-    ASSERT_TRUE(waitForSumFactor(reader, 2.0));
-}
-
 TEST_F(SumTest, SyncFailureParked)
 {
     fb.setPropertyValue("MaxSynchronizationDistance", 0.1);
-    fb.setPropertyValue("RecoveryRetryInterval", 0.2);
 
     auto sBehind = makeSignal("sBehind", 1000, 1, 0);       // starts at t = 0
     auto sAhead = makeSignal("sAhead", 1000, 1, 10000);     // starts 10 s later
@@ -655,20 +610,20 @@ TEST_F(SumTest, SyncFailureParked)
     ASSERT_TRUE(waitForStatusMessageContains("SumPort_1"));
     ASSERT_TRUE(waitForSumFactor(reader, 1.0));
 
-    // Aligned data arrives (the stale queue was dropped while parked): probe recovers it
+    // A synchronization failure resolves by the producer moving onto an alignable offset - that
+    // is data, and a parked input's port is deactivated, so its data is dropped at the connection
+    // and produces no event. With no evidence to act on the FB leaves the port parked: the healthy
+    // input keeps summing alone. (The FB used to re-include parked ports speculatively to catch
+    // this; that probe went with data-loss detection, since a speculative re-include cannot be
+    // told apart from waiting on a dead input.)
     sBehind.nextTick = sAhead.nextTick;
-    const bool recovered = waitFor(
-        [&]
-        {
-            sendRamp(sBehind, 10);
-            sendRamp(sAhead, 10);
-            return getStatus() == ComponentStatus::Ok;
-        });
-    ASSERT_TRUE(recovered);
-
-    sendRamp(sBehind, 50);
-    sendRamp(sAhead, 50);
-    ASSERT_TRUE(waitForSumFactor(reader, 2.0));
+    for (int i = 0; i < 20; ++i)
+    {
+        sendRamp(sBehind, 10);
+        sendRamp(sAhead, 10);
+    }
+    ASSERT_TRUE(waitForSumFactor(reader, 1.0));
+    ASSERT_NE(getStatusMessage().find("cannot synchronize"), std::string::npos);
 }
 
 TEST_F(SumTest, NoCommonTickParked)
@@ -701,7 +656,6 @@ TEST_F(SumTest, NoCommonTickParked)
 
 TEST_F(SumTest, AllPortsParkedNoOutput)
 {
-    fb.setPropertyValue("RecoveryRetryInterval", 0.2);
 
     const auto complexDescriptor = DataDescriptorBuilder().setSampleType(SampleType::ComplexFloat32).build();
     auto s1 = makeSignal("s1", 1000, 1);
@@ -733,8 +687,6 @@ TEST_F(SumTest, AllPortsParkedNoOutput)
 
 TEST_F(SumTest, WarningMessageContents)
 {
-    fb.setPropertyValue("DataLossTimeout", 0.2);
-    fb.setPropertyValue("RecoveryRetryInterval", 60.0);  // no probes during the assertions
 
     auto s1 = makeSignal("s1", 1000, 1);
     auto sBad = makeSignal("sBad", 1000, 1);
@@ -765,64 +717,4 @@ TEST_F(SumTest, WarningMessageContents)
     ASSERT_NE(message.find("SumPort_2"), std::string::npos);
     ASSERT_NE(message.find("SumPort_3"), std::string::npos);
     ASSERT_TRUE(waitForSumFactor(reader, 1.0));
-}
-
-TEST_F(SumTest, ProbeDoesNotFlap)
-{
-    fb.setPropertyValue("RecoveryRetryInterval", 0.2);
-
-    auto healthy = makeSignal("healthy", 1000, 1);
-    auto bad = makeSignal("bad", 1000, 1);
-    const auto complexDescriptor = DataDescriptorBuilder().setSampleType(SampleType::ComplexFloat32).build();
-    bad.value.setDescriptor(complexDescriptor);
-
-    fb.getInputPorts()[0].connect(healthy.value);
-    fb.getInputPorts()[1].connect(bad.value);
-
-    auto reader = createSumReader();
-    ASSERT_TRUE(waitForStatusMessageContains("SumPort_2"));
-
-    // Stream through several probe cycles of the persistently bad port: the healthy input's
-    // output must stay gap-free (probes cost a bounded resync, never data)
-    std::vector<double> values;
-    std::vector<std::int64_t> ticks;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    SizeT sent = 0;
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        sendRamp(healthy, 10);
-        sent += 10;
-
-        SizeT available = reader.getAvailableCount();
-        if (available > 0)
-        {
-            std::vector<double> valueChunk(available);
-            std::vector<std::int64_t> tickChunk(available);
-            reader.readWithDomain(valueChunk.data(), tickChunk.data(), &available);
-            values.insert(values.end(), valueChunk.begin(), valueChunk.begin() + available);
-            ticks.insert(ticks.end(), tickChunk.begin(), tickChunk.begin() + available);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-
-    // Collect the tail
-    std::vector<double> tailValues;
-    std::vector<std::int64_t> tailTicks;
-    if (readSumOutput(reader, sent - values.size(), tailValues, tailTicks, 2000))
-    {
-        values.insert(values.end(), tailValues.begin(), tailValues.end());
-        ticks.insert(ticks.end(), tailTicks.begin(), tailTicks.end());
-    }
-
-    ASSERT_GT(values.size(), 100u);
-    for (SizeT i = 0; i < values.size(); ++i)
-    {
-        ASSERT_DOUBLE_EQ(values[i], static_cast<double>(ticks[i]));
-        if (i > 0)
-            ASSERT_EQ(ticks[i] - ticks[i - 1], 1) << "gap in the healthy stream at index " << i;
-    }
-
-    // The bad port is still parked
-    ASSERT_EQ(getStatus(), ComponentStatus::Warning);
-    ASSERT_NE(getStatusMessage().find("SumPort_2"), std::string::npos);
 }

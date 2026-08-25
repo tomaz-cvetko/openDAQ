@@ -26,7 +26,7 @@ using namespace std::chrono;
 BEGIN_NAMESPACE_OPENDAQ
 
 // The multi reader internals (Input, QueueReader, SynchronizationManager, ReadCoordinator,
-// NotificationCoordinator, DataLossMonitor) live in daq::multi_reader
+// NotificationCoordinator) live in daq::multi_reader
 using namespace multi_reader;
 
 // --- Construction -----------------------------------------------------------------------------
@@ -36,7 +36,7 @@ namespace
 
 // The legacy list factories delegate through here so the builder constructor is the single
 // wiring path. The builder's defaults already match the legacy behavior (SameThread
-// notifications, no main input, no sync distance, no data-loss timeout).
+// notifications, no main input, no sync distance).
 MultiReaderBuilderPtr builderFromLegacyArgs(const ListPtr<IComponent>& list,
                                             SampleType valueReadType,
                                             SampleType domainReadType,
@@ -107,7 +107,6 @@ MultiReaderImpl::MultiReaderImpl(MultiReaderImpl* old, SampleType valueReadType,
         tickOffsetTolerance = old->tickOffsetTolerance;
         mainInputId = old->mainInputId;
         maxSynchronizationDistance = old->maxSynchronizationDistance;
-        dataLossTimeout = old->dataLossTimeout;
         requiredCommonSampleRate = old->requiredCommonSampleRate;
         allowDifferentRates = old->allowDifferentRates;
         notificationMethod = old->notificationMethod;
@@ -136,14 +135,6 @@ MultiReaderImpl::MultiReaderImpl(MultiReaderImpl* old, SampleType valueReadType,
         readCoordinator = std::make_unique<ReadCoordinator>(loggerComponent);
         notificationCoordinator = std::make_unique<NotificationCoordinator>(context.getScheduler(), loggerComponent);
         notificationCoordinator->setEvaluationCallback([this] { onCoalescedEvaluation(); });
-        dataLossMonitor = std::make_unique<DataLossMonitor>();
-        dataLossMonitor->setDeadlineCallback(
-            [this]
-            {
-                // Deadlines enter the same coalesced evaluation path as packets
-                notificationCoordinator->requestEvaluation();
-                notifyCondition.notify_all();
-            });
         applyConfigToSyncManager();
 
         createSlots(ports);
@@ -156,7 +147,6 @@ MultiReaderImpl::MultiReaderImpl(MultiReaderImpl* old, SampleType valueReadType,
                 applySlotUsedLocked(slots[i], usedFlags[i]);
                 slots[i]->getQueueReader().seedDescriptors(oldValueDescriptors[i], oldDomainDescriptors[i]);
             }
-            applyDataLossTimeoutLocked();
             evaluateStateLocked();
         }
         replaySlotCallbacks();
@@ -199,7 +189,6 @@ MultiReaderImpl::MultiReaderImpl(const MultiReaderBuilderPtr& builder)
         if (mainInputId.assigned() && mainInputId.getLength() == 0)
             mainInputId = nullptr;
         maxSynchronizationDistance = builder.getMaxSynchronizationDistance();
-        dataLossTimeout = builder.getDataLossTimeout();
 
         resolvedDomainReadType = domainReadType == SampleType::Undefined ? SampleType::Int64 : domainReadType;
 
@@ -207,14 +196,6 @@ MultiReaderImpl::MultiReaderImpl(const MultiReaderBuilderPtr& builder)
         readCoordinator = std::make_unique<ReadCoordinator>(loggerComponent);
         notificationCoordinator = std::make_unique<NotificationCoordinator>(context.getScheduler(), loggerComponent);
         notificationCoordinator->setEvaluationCallback([this] { onCoalescedEvaluation(); });
-        dataLossMonitor = std::make_unique<DataLossMonitor>();
-        dataLossMonitor->setDeadlineCallback(
-            [this]
-            {
-                // Deadlines enter the same coalesced evaluation path as packets
-                notificationCoordinator->requestEvaluation();
-                notifyCondition.notify_all();
-            });
         applyConfigToSyncManager();
 
         auto ports = createOrAdoptPorts(sourceComponents);
@@ -228,7 +209,6 @@ MultiReaderImpl::MultiReaderImpl(const MultiReaderBuilderPtr& builder)
             // Adopted ports may arrive deactivated (a previous owner parked them via
             // setInputUsed(false)); their active state belongs to this reader now
             setPortsActiveLocked(isActive);
-            applyDataLossTimeoutLocked();
             evaluateStateLocked();
         }
         replaySlotCallbacks();
@@ -242,8 +222,6 @@ MultiReaderImpl::MultiReaderImpl(const MultiReaderBuilderPtr& builder)
 
 MultiReaderImpl::~MultiReaderImpl()
 {
-    if (dataLossMonitor)
-        dataLossMonitor->detach();
     if (notificationCoordinator)
         notificationCoordinator->detach();
     for (auto* slot : slots)
@@ -374,8 +352,6 @@ void MultiReaderImpl::createSlots(const ListPtr<IInputPortConfig>& inputPorts)
         slots.push_back(slot);
         ++position;
     }
-
-    dataLossMonitor->resize(slots.size());
 }
 
 void MultiReaderImpl::replaySlotCallbacks(SizeT firstSlot)
@@ -405,12 +381,6 @@ void MultiReaderImpl::applyConfigToSyncManager()
     syncManager->setAllowDifferentRates(allowDifferentRates);
     syncManager->setStartOnFullUnitOfDomain(startOnFullUnitOfDomain);
     syncManager->setMaxSynchronizationDistance(ratioSecondsToDuration(maxSynchronizationDistance));
-}
-
-void MultiReaderImpl::applyDataLossTimeoutLocked()
-{
-    const auto duration = ratioSecondsToDuration(dataLossTimeout);
-    dataLossMonitor->setTimeout(std::chrono::duration_cast<std::chrono::nanoseconds>(duration));
 }
 
 void MultiReaderImpl::onExitLocked(ReaderBehavior state){}
@@ -562,34 +532,10 @@ std::optional<std::int64_t> MultiReaderImpl::readOffsetLocked() const
     return std::nullopt;
 }
 
-std::vector<SizeT> MultiReaderImpl::visibleLostSlotsLocked() const
-{
-    const auto lost = dataLossMonitor->lostSlots();
-    if (lost.empty())
-        return {};
-
-    // "Can no longer contribute" is < one aligned block, not empty: block-aligned reads floor to
-    // whole blocks, so a residual sub-block (possible whenever an input's divider != blockLcm) is
-    // unreadable and, with the producer dead, no event will ever end its segment to let it drain.
-    // Gating on == 0 would keep the reader serving forever without surfacing the loss.
-    const SizeT block = syncManager->hasModel() ? syncManager->getModel().blockLcm : 1;
-    std::vector<SizeT> drained;
-    for (const auto index : lost)
-    {
-        if (slots[index]->getQueueReader().getAvailableSamples() < block)
-            drained.push_back(index);
-    }
-    return drained;
-}
-
 // --- Establishing -------------------------------------------------------------------------------
 
 std::optional<Fault> MultiReaderImpl::evaluateInactiveLocked()
 {
-    // Inactive readers are not monitored for data loss
-    for (SizeT i = 0; i < slots.size(); ++i)
-        dataLossMonitor->setMonitored(i, false);
-
     std::vector<QueueReader*> readers;
     std::vector<SizeT> slotIndices;
     collectUsedReadersInto(readers, slotIndices);
@@ -621,7 +567,7 @@ std::optional<Fault> MultiReaderImpl::evaluateInactiveLocked()
 
 /**
  * @brief Everything that has to hold before any alignment question is worth asking, in precedence
- * order: the used set and the main input, connections, the data-loss monitoring refresh, leading
+ * order: the used set and the main input, connections, leading
  * events, descriptors, per-input validity, deadlines, and the cross-input model.
  *
  * Each stage either settles here naming what blocks advancement, or hands a consumer-resolvable
@@ -695,11 +641,6 @@ ReaderStateTransition MultiReaderImpl::evaluateEstablishingLocked()
             return settled(faultWithCulprits(FaultType::Unconnected, "Inputs", " have no signal connected", std::move(unconnected)));
         }
     }
-
-    // Data-loss monitoring covers exactly the used, connected inputs of an active reader;
-    // everything else is unmonitored and disarmed
-    for (SizeT i = 0; i < slots.size(); ++i)
-        dataLossMonitor->setMonitored(i, slots[i]->isUsed() && slots[i]->isConnected());
 
     // Leading events preempt everything below them
     {
@@ -792,15 +733,6 @@ ReaderStateTransition MultiReaderImpl::evaluateEstablishingLocked()
         }
     }
 
-    // Deadlines. In-band: an input's buffered pre-loss data stays readable (the producer went
-    // silent AFTER producing it), so the loss only ends the establishment once the affected input
-    // can no longer contribute a whole block.
-    if (auto lost = visibleLostSlotsLocked(); !lost.empty())
-    {
-        invalidateSynchronizationLocked();
-        return faulted(faultWithCulprits(FaultType::DataLost, "Inputs", " missed their packet deadline", std::move(lost)));
-    }
-
     // The cross-input model, built only when absent. buildCommonModel assigns the model wholesale,
     // which clears commonStart - so rebuilding an existing one would destroy a synchronization the
     // reader is entitled to keep. Absent is the honest trigger: everything that can move the model
@@ -885,14 +817,6 @@ ReaderStateTransition MultiReaderImpl::evaluateSynchronizingLocked()
         }
         if (!eventInputs.empty())
             return settled(faultWithCulprits(FaultType::EventPending, "Events pending on inputs", "", std::move(eventInputs)));
-    }
-
-    // Deadlines, by the shared in-band rule: a crossed deadline only counts once the input can no
-    // longer contribute a whole aligned block.
-    if (auto lost = visibleLostSlotsLocked(); !lost.empty())
-    {
-        invalidateSynchronizationLocked();
-        return faulted(faultWithCulprits(FaultType::DataLost, "Inputs", " missed their packet deadline", std::move(lost)));
     }
 
     // Every input needs something unread before an alignment attempt means anything. Its own stage
@@ -996,14 +920,6 @@ ReaderStateTransition MultiReaderImpl::evaluateReadyLocked()
             return settled(faultWithCulprits(FaultType::EventPending, "Events pending on inputs", "", std::move(eventInputs)));
     }
 
-    // Deadlines, by the shared in-band rule. Unlike an event, a lost input cannot be recovered by
-    // reading: the producer went silent, so the consumer has to park the input.
-    if (auto lost = visibleLostSlotsLocked(); !lost.empty())
-    {
-        invalidateSynchronizationLocked();
-        return faulted(faultWithCulprits(FaultType::DataLost, "Inputs", " missed their packet deadline", std::move(lost)));
-    }
-
     return settled();
 }
 
@@ -1030,18 +946,17 @@ ReaderStateTransition MultiReaderImpl::evaluateErrorLocked()
 
 void MultiReaderImpl::setStateLocked(ReaderState newState, std::string message, std::vector<SizeT> affected)
 {
-    // Entering an InputsFailed-family state (Incompatible, SynchronizationFailed, DataLost) - or
+    // Entering an InputsFailed-family state (Incompatible, SynchronizationFailed) - or
     // changing which inputs it affects while in one - is a condition the consumer must act on that
     // carries no returnable data and, once the descriptors that caused it are cached, no
-    // returnable event either. The two cases that would otherwise wake nobody: a data-loss
-    // deadline (no packet at all), and re-probing a persistently incompatible / unsynchronizable
+    // returnable event either. Case that would otherwise wake nobody: re-probing a persistently
+    // incompatible / unsynchronizable
     // input (its descriptor is already known, so no new event fires). Latch a one-shot callback
     // wake so the reader itself notifies the consumer, which then reads the naming status
     // (spec 3.5/3.6). Edge-triggered: an unchanged failure re-evaluation does not re-latch, so
     // healthy-input packets cannot re-fire it while the failure persists.
     const bool inputsFailed = newState == ReaderState::Incompatible ||
-                              newState == ReaderState::SynchronizationFailed ||
-                              newState == ReaderState::DataLost;
+                              newState == ReaderState::SynchronizationFailed;
     if (inputsFailed && (newState != state || affected != stateAffectedInputs))
     {
         notificationCoordinator->setStateChangeNotify(true);
@@ -1049,10 +964,7 @@ void MultiReaderImpl::setStateLocked(ReaderState newState, std::string message, 
         // (no-scheduler) executor would re-enter onCoalescedEvaluation and deadlock. The wake
         // is delivered without it: an InputsFailed state is non-Synchronized, so the reader sets
         // wakeOnAnyPacket for every slot (publishProducerGateLocked) and the next packet forces
-        // an evaluation that observes the latch; the pure data-loss deadline (no packet at all)
-        // schedules from the monitor's own callback, outside any lock. When the transition
-        // happens inside a coalesced evaluation (an escalated ladder), that same
-        // onCoalescedEvaluation observes the latch after the ladder returns.
+        // an evaluation that observes the latch.
     }
 
     state = newState;
@@ -1149,7 +1061,6 @@ StateContext MultiReaderImpl::makeStateContextLocked()
     return StateContext(slots,
                         *syncManager,
                         *readCoordinator,
-                        *dataLossMonitor,
                         dataPlane,
                         nextReadTick,
                         stateMessage,
@@ -1321,7 +1232,6 @@ void MultiReaderImpl::slotPacketReceived(SizeT slotIndex, bool forceEvaluation)
     // already raised its gate flags from a minimal connection introspection.
     // Mark the data plane changed before the notify below, so a consumer woken by it sees it.
     dataPlane.dirty.store(true, std::memory_order_release);
-    dataLossMonitor->onPacket(slotIndex);
 
     // An evaluation task is scheduled only when the callback gate is open - any event flag,
     // every used slot ready, or a latched state-change wake - or when the slot could not trust
@@ -1396,7 +1306,6 @@ ReadStatus toReadStatus(ReaderState state, bool hasEvents)
             return ReadStatus::Event;
         case ReaderState::Incompatible:
         case ReaderState::SynchronizationFailed:
-        case ReaderState::DataLost:
             return ReadStatus::InputsFailed;
         case ReaderState::Error:
             return ReadStatus::Fail;
@@ -1425,9 +1334,6 @@ void MultiReaderImpl::buildInputStateSnapshotLocked(std::vector<std::pair<String
             break;
         case ReaderState::SynchronizationFailed:
             failureState = InputState::SynchronizationFailed;
-            break;
-        case ReaderState::DataLost:
-            failureState = InputState::DataLost;
             break;
         default:
             break;
@@ -2116,10 +2022,6 @@ ErrCode MultiReaderImpl::removeInput(IString* id)
     slotObjects.erase(slotObjects.begin() + position);
     reindexSlotsLocked();
 
-    // Only the removed input's per-slot state goes; the remaining
-    // inputs keep their readiness/event flags and armed data-loss deadlines
-    dataLossMonitor->erase(position);
-
     settleLocked([this](StateContext& ctx) { return currentState->inputSetChanged(ctx); });
     return OPENDAQ_SUCCESS;
 }
@@ -2137,8 +2039,6 @@ ErrCode MultiReaderImpl::setInputUsed(IString* id, Bool isUsed)
 
     auto* slot = slots[position];
     applySlotUsedLocked(slot, isUsed);
-    if (!isUsed)
-        dataLossMonitor->setMonitored(position, false);
 
     if (isUsed)
     {
@@ -2292,8 +2192,6 @@ ErrCode MultiReaderImpl::getIsValid(Bool* isValid)
 
 void MultiReaderImpl::internalDispose(bool)
 {
-    if (dataLossMonitor)
-        dataLossMonitor->detach();
     if (notificationCoordinator)
         notificationCoordinator->detach();
     for (auto* slot : slots)

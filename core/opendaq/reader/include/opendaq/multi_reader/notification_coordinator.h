@@ -88,7 +88,7 @@ public:
 
     /// One-shot latch: raise the callback gate for a state change that carries no returnable
     /// data or event (a transition into an InputsFailed state - Incompatible /
-    /// SynchronizationFailed / DataLost). Set by the owner on the transition; the owner consumes
+    /// SynchronizationFailed). Set by the owner on the transition; the owner consumes
     /// it (sets false) once the callback has fired, so a single occurrence wakes the consumer
     /// exactly once and does not re-fire while it persists.
     void setStateChangeNotify(bool notify);

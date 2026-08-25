@@ -11,22 +11,18 @@ Implementation deltas vs the plan text below (§5 records them in detail):
    only through the reader's forwarding (the slots own the ports' listener seats), and
    packet-paced probe/staleness checks still need it. Only the parked-port recovery hook moved
    to the status surface (`probeEventfulParkedLocked` on `InputState::Event`).
-2. In-band data loss (§2.6) is implemented **without a queue marker**: the deadline no longer
-   invalidates while the lost input still has buffered data; the loss becomes the reader state
-   at the first evaluation after that input's queue drains. The draining read itself reports
-   its pre-drain state; the next call reports `InputsFailed`.
-3. The 13-step evaluation survives as the **transition handler** (run by mutators, events,
+2. The 13-step evaluation survives as the **transition handler** (run by mutators, events,
    deadlines and establishment states); the data plane runs `refreshDataPlaneLocked`, which
    drains only packet-pending slots and escalates on events/deadlines only. N6's observable
    goal ("no checks after sync until an event") holds; the further decomposition into
    per-component handlers remains open as a refactoring, not a behavior change.
-4. New mechanism discovered during implementation: `exposeBuriedEventsLocked` — a failed input
+3. New mechanism discovered during implementation: `exposeBuriedEventsLocked` — a failed input
    with a corrective descriptor change buried behind unreadable stale data drops that data
    (dropForInactive semantics) so the fix can surface. Without it, an actively producing
    failing input could never recover (only the parked path recovered before).
-5. `QueueReader::hasQueuedEventPackets()` — sticky adoption-time marker letting the fast path
+4. `QueueReader::hasQueuedEventPackets()` — sticky adoption-time marker letting the fast path
    detect buried events at O(1) in the no-event steady state.
-6. Kept as-is: `getStateMessage` name; event-packet dict keys stay port global ids (unifying
+5. Kept as-is: `getStateMessage` name; event-packet dict keys stay port global ids (unifying
    them with input ids would break existing key consumers and is deferred).
 
 Numbering: C1–C12 are the inline `// COMMENT:` markers from `343fe1ae`; C13–C15 are the markers
@@ -99,8 +95,7 @@ the new ones:
 
 - `Event` is transient (what *this read* encountered); the rest are persistent snapshots. After an
   `Event` read is handled, the next read reports the resulting persistent state: `Ok` after an
-  applied descriptor change, `InputsFailed` after a data loss, `Preparing` during a triggered
-  resync.
+  applied descriptor change, `Preparing` during a triggered resync.
 - `MultiReaderState`, `getState`, and `EventPending` leave the public API. `getValid()` (base
   `IReaderStatus`) becomes false **only** for `Fail` on the multi reader status — the sum FB work
   already proved that "invalid on recoverable states" misleads consumers into rebuilds.
@@ -137,7 +132,7 @@ Naming: `Preparing` preferred over `Pending` here to avoid collision with the pe
 
   ```
   enum class InputState { Ok, Pending, Event, Incompatible, SynchronizationFailed,
-                          DataLost, Unused }
+                          Unused }
   ```
 
   `Pending` = connected but not yet contributing (awaiting connect/descriptors/data/alignment) —
@@ -147,7 +142,7 @@ Naming: `Preparing` preferred over `Pending` here to avoid collision with the pe
   while an unused input has pending events its dict entry reads `Event`, not `Unused` — acceptable
   because the used/unused set is consumer-controlled knowledge (the consumer parked it; the dict
   tells it something happened there). Reader-level `InputsFailed` ⇔ at least one **used** input in
-  `{Incompatible, SynchronizationFailed, DataLost}`. Per-input human-readable detail stays in the
+  `{Incompatible, SynchronizationFailed}`. Per-input human-readable detail stays in the
   single `getStateMessage`.
 - Sum FB: add a bool property (working name `IgnoreFaultyInputs`, default true = today's parking
   behavior) — when false, a failing input keeps the whole FB in Warning without being excluded.
@@ -323,8 +318,7 @@ Two per-slot flags, maintained by the slot's own components:
 Two trigger classes with different timing:
 
 - **In-band** (have a queue position; data before them stays readable; `HasEvent` becomes true
-  only when they reach the readable frontier): descriptor change, gap, and **data loss** (§2.6 —
-  the deadline inserts a marker *behind* everything already buffered).
+  only when they reach the readable frontier): descriptor change, gap.
 - **Out-of-band** (no queue position; take effect immediately in their own call/callback under
   the mutex): `slotConnected`/`slotDisconnected`, `setInputUsed`, `setActive`,
   `addInput`/`removeInput`, `setMainInput`. Runtime config changes disappear as a trigger class
@@ -396,9 +390,6 @@ availability only.
 - The **sum FB is the reference example** (Q5): parked-port recovery moves onto this path, and
   the FB drops `setExternalListener` entirely — a descriptor fix on a parked port produces
   `onDataAvailable` → `deferredCheck` → dict shows `Event` on the parked port → immediate probe.
-  One recovery path stays timer/traffic-paced: silent data resume after data loss (data packets
-  on an inactive port are dropped at the connection and produce no event), which is what the
-  periodic probe remains for.
 
 ### 2.4 Stable slots (S1)
 
@@ -424,26 +415,6 @@ availability only.
 | `MultiReaderStatusEx` factory | 8 fields | `MultiReaderStatusBuilder`, 5 explicit fields |
 | `MultiReaderImpl` interfaces | implements `IInputPortNotifications` | dropped (slots are the only port listeners) |
 | `onDataAvailable` gate | `anyUsedEvent() \|\| allUsedReady()` (used inputs only) | `allUsed(HasData) \|\| any(HasEvent)`, unused inputs included (Q5) |
-| data loss | instant invalidation; buffered pre-loss data discarded | in-band marker; buffered data readable first, then `Event`/`DataLost` (§2.6) |
-
-### 2.6 In-band data loss (resolved 2026-07-19)
-
-Data loss stops being an instant invalidation and becomes an **in-band event**, obeying the same
-read pattern as every other event:
-
-- The `DataLossMonitor` deadline callback no longer flips reader state. It inserts a **loss
-  marker** into the slot's queue *behind everything already buffered* — implementation choice: a
-  synthesized gap-style event in `QueueReader`, so the frontier machinery handles it uniformly.
-- Buffered pre-loss data stays readable: the producer went silent *after* producing it, so it is
-  valid; `HasData` remains true and aligned reads keep returning it.
-- The read that drains to the marker returns the remaining data **and** `ReadStatus::Event`, with
-  that input's dict entry at `DataLost` — "return all the data and have the status of the read be
-  the data loss".
-- Subsequent reads report `InputsFailed` (persistent) until recovery. If data resumed after the
-  marker, recovery is a resync from post-marker data — identical to gap handling. A
-  `setInputUsed(false → true)` recovery cycle now drops only post-marker stale content, not the
-  valid pre-loss buffer (today the immediate invalidation makes that buffer unreadable and
-  recovery discards it — `08_internal_architecture.md` §5.10).
 
 ---
 

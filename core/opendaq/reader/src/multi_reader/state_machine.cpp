@@ -61,7 +61,6 @@ StateId stateIdFor(ReaderState substate, bool isActive)
             return StateId::Establishing;
         case ReaderState::Incompatible:
         case ReaderState::SynchronizationFailed:
-        case ReaderState::DataLost:
             return StateId::InputsFailed;
         case ReaderState::Synchronized:
             return StateId::Ready;
@@ -147,8 +146,8 @@ void adoptUnusedSlotEvents(Input& slot)
  * last input starts delivering. Event flags stay exactly as the state derivation left them.
  *
  * Forcing an evaluation per packet is what preserves the liveness of the establishment, failure and
- * recovery paths: a DataLost slot's reviving packet, or a Synchronizing slot's alignment progress,
- * must never wait on a gate whose minimum cannot be met yet.
+ * recovery paths: a Synchronizing slot's alignment progress must never wait on a gate whose minimum
+ * cannot be met yet.
  */
 void publishGateWhileEstablishing(StateContext& ctx)
 {
@@ -219,9 +218,6 @@ StateOutcome MultiReaderState::slotConnected(StateContext& ctx, SizeT /*slot*/) 
 
 StateOutcome MultiReaderState::slotDisconnected(StateContext& ctx, SizeT slot) const
 {
-    // Disarm immediately: the derivation can return before its monitoring refresh while another input
-    // is unconnected, and a stale arrival must not count toward a deadline after a reconnect.
-    ctx.dataLossMonitor.setMonitored(slot, false);
     ctx.invalidateModel();
     return deriveState(ctx);
 }
@@ -352,12 +348,12 @@ public:
         auto& plane = ctx.dataPlane;
 
         // Nothing to do if nothing changed since the last pass: no packet arrived and no read
-        // consumed, and no deadline is pending. A buried event can only surface through an arrival or
+        // consumed. A buried event can only surface through an arrival or
         // a consumption, so there is nothing to re-check - this collapses the repeated refreshes of a
         // poll-then-read loop to one real pass. Any cached availability stays valid across this early
         // return: with nothing arrived and nothing consumed the counts cannot have moved.
         const bool arrived = plane.dirty.exchange(false, std::memory_order_acquire);
-        if (!arrived && !plane.consumed && !ctx.dataLossMonitor.hasLostSlots())
+        if (!arrived && !plane.consumed)
             return false;
         plane.consumed = false;
 
@@ -444,13 +440,12 @@ public:
             }
         }
 
-        // Deadlines are maintained by the monitor's waiter thread; an unresolved loss must re-enter
-        // the full derivation (it decides when the loss becomes visible)
-        if (escalate || ctx.dataLossMonitor.hasLostSlots())
+        if (escalate)
         {
-            // The full derivation can drop partial segments or change state, so the availability
-            // gathered above is not authoritative; it clears the cache and consumers fall back to a
-            // direct walk.
+            // A blocked input on the read path: the full derivation has to run to discard the
+            // residual and surface the event. It can drop partial segments or change state, so the
+            // availability gathered above is not authoritative - the caller clears the cache and
+            // consumers fall back to a direct walk.
             return true;
         }
 
@@ -473,10 +468,6 @@ public:
 
     bool updateCallbackState(StateContext& ctx) const override
     {
-        // A crossed deadline needs the full derivation: it decides when the loss becomes visible.
-        if (ctx.dataLossMonitor.hasLostSlots())
-            return true;
-
         const bool haveModel = ctx.syncManager.hasModel();
 
         for (auto* slot : ctx.slots)
@@ -622,12 +613,6 @@ public:
             if (reader->hasPendingEvents())
                 return deriveState(ctx);
         }
-
-        // Whether a crossed deadline actually ends this state is the derivation's rule (less than one
-        // aligned block buffered, not empty), so hand over rather than re-implement it
-        if (ctx.dataLossMonitor.hasLostSlots())
-            return deriveState(ctx);
-
         return {ReaderState::Synchronized, {}, {}};
     }
 
@@ -708,7 +693,6 @@ void applyStateInvariants(StateContext& ctx, ReaderState substate)
     switch (substate)
     {
         case ReaderState::EventPending:
-        case ReaderState::DataLost:
             ctx.invalidateSynchronization();
             break;
         default:
@@ -722,10 +706,6 @@ void applyStateInvariants(StateContext& ctx, ReaderState substate)
 /// {Inactive, EventPending}.
 StateOutcome deriveWhileInactive(StateContext& ctx)
 {
-    // Inactive readers are not monitored for data loss
-    for (SizeT i = 0; i < ctx.slots.size(); ++i)
-        ctx.dataLossMonitor.setMonitored(i, false);
-
     std::vector<SizeT> eventInputs;
     std::vector<SizeT> slotIndices;
     const auto readers = ctx.collectUsedReaders(slotIndices);
@@ -755,7 +735,7 @@ StateOutcome deriveWhileInactive(StateContext& ctx)
 
 /**
  * @brief Everything that has to hold before any alignment question is worth asking: the used set and
- * the main input, connections, the data-loss monitoring refresh and the leftover-segment discard,
+ * the main input, connections and the leftover-segment discard,
  * leading events, descriptors, and per-input validity - in that precedence order.
  *
  * @return the substate to report when something blocks reading; nothing when @p inputs is filled and
@@ -818,11 +798,6 @@ std::optional<StateOutcome> deriveInputBlocker(StateContext& ctx, InputSet& inpu
             return outcomeWithAffected(ReaderState::WaitingForConnections, "Inputs", " have no signal connected", std::move(unconnected));
         }
     }
-
-    // Data-loss monitoring covers exactly the used, connected inputs of an active reader; everything
-    // else is unmonitored and disarmed
-    for (SizeT i = 0; i < ctx.slots.size(); ++i)
-        ctx.dataLossMonitor.setMonitored(i, ctx.slots[i]->isUsed() && ctx.slots[i]->isConnected());
 
     // While synchronized, partial blocks in front of an event are silently discarded so the event
     // can surface
@@ -923,37 +898,6 @@ std::optional<StateOutcome> deriveInputBlocker(StateContext& ctx, InputSet& inpu
     return std::nullopt;
 }
 
-/**
- * @brief Data-loss deadlines. In-band: an input's buffered pre-loss data stays readable (the producer
- * went silent AFTER producing it), so the loss only becomes the reader state once the affected input
- * can no longer contribute. Recovery is per input on its next packet.
- */
-std::optional<StateOutcome> deriveDataLoss(StateContext& ctx)
-{
-    const auto lost = ctx.dataLossMonitor.lostSlots();
-    if (lost.empty())
-        return std::nullopt;
-
-    // "Can no longer contribute" is < one aligned block, not empty: block-aligned reads floor to
-    // whole blocks, so a residual sub-block (possible whenever an input's divider != blockLcm) is
-    // unreadable and, with the producer dead, no event will ever end its segment to let it drain.
-    // Gating on == 0 would stall the reader in Synchronized forever, never surfacing the loss.
-    const SizeT block = ctx.syncManager.hasModel() ? ctx.syncManager.getModel().blockLcm : 1;
-    std::vector<SizeT> drainedLost;
-    for (const auto index : lost)
-    {
-        if (ctx.slots[index]->getQueueReader().getAvailableSamples() < block)
-            drainedLost.push_back(index);
-    }
-    if (drainedLost.empty())
-    {
-        // Lost but a full block still buffered: keep reading - the loss surfaces once the input can
-        // no longer fill a block
-        return std::nullopt;
-    }
-    return outcomeWithAffected(ReaderState::DataLost, "Inputs", " missed their packet deadline", std::move(drainedLost));
-}
-
 /// The cross-input model, data on every input, and the alignment itself.
 StateOutcome deriveAlignment(StateContext& ctx, const InputSet& inputs)
 {
@@ -1026,9 +970,6 @@ StateOutcome deriveState(StateContext& ctx)
         InputSet inputs;
         if (auto blocker = deriveInputBlocker(ctx, inputs); blocker.has_value())
             return std::move(*blocker);
-
-        if (auto lost = deriveDataLoss(ctx); lost.has_value())
-            return std::move(*lost);
 
         // Already synchronized: nothing further to establish, and the model is deliberately not
         // rebuilt - that is what makes this the fast answer
