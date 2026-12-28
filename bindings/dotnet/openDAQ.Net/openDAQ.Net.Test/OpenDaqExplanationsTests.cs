@@ -254,7 +254,7 @@ public class OpenDaqExplanationsTests : OpenDAQTestsBase
     [Category(SKIP_SETUP_DEVICE)]
     public void Test_0001_ComponentTreeComponentStatusesTest()
     {
-        var scalingFb = instance.AddFunctionBlock("RefFBModuleScaling");
+        var scalingFb = instance.AddFunctionBlock("RefFBModuleScalingGroup");
         Console.Write("The Scaling Function Block available statuses: ");
         foreach (string statusName in scalingFb.StatusContainer.Statuses.Keys)
             Console.Write($"\"{statusName}\"; ");
@@ -338,7 +338,7 @@ public class OpenDaqExplanationsTests : OpenDAQTestsBase
     public void Test_0201_ComponentTreeFunctionBlockInputPortsTest()
     {
         #region not for documentation
-        var fb = instance.AddFunctionBlock("RefFBModuleScaling");
+        var fb = instance.AddFunctionBlock("RefFBModuleScalingGroup").AddFunctionBlock("RefFBModuleScalingInstance");
         var inputPort = fb.GetInputPorts()[0];
         #endregion not for documentation
 
@@ -352,7 +352,7 @@ public class OpenDaqExplanationsTests : OpenDAQTestsBase
     [Category(SKIP_SETUP_DEVICE)]
     public void Test_0202_ComponentTreeFunctionBlockInstantiationTest()
     {
-        FunctionBlock fb = instance.AddFunctionBlock("RefFBModuleFFT");
+        FunctionBlock fb = instance.AddFunctionBlock("RefFBModuleFFTGroup");
         // Function Block appears under FunctionBlocks of the instance
         IListObject<FunctionBlock> fbs = instance.GetFunctionBlocks();
         FunctionBlock fb1 = fbs[fbs.Count - 1];
@@ -379,7 +379,7 @@ public class OpenDaqExplanationsTests : OpenDAQTestsBase
     public void Test_0401_ComponentTreeDataPathConnectionTest()
     {
         #region not for documentation
-        var fb = instance.AddFunctionBlock("RefFBModuleScaling");
+        var fb = instance.AddFunctionBlock("RefFBModuleScalingGroup").AddFunctionBlock("RefFBModuleScalingInstance");
         var inputPort = fb.GetInputPorts()[0];
         #endregion not for documentation
 
@@ -392,7 +392,7 @@ public class OpenDaqExplanationsTests : OpenDAQTestsBase
     public void Test_0402_ComponentTreeDataPathInputPortTest()
     {
         #region not for documentation
-        var fb = instance.AddFunctionBlock("RefFBModuleScaling");
+        var fb = instance.AddFunctionBlock("RefFBModuleScalingGroup").AddFunctionBlock("RefFBModuleScalingInstance");
         var inputPort = fb.GetInputPorts()[0];
         inputPort.Connect(signal);
         #endregion not for documentation

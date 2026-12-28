@@ -161,7 +161,7 @@ static InstancePtr CreateUpdatedServerInstance()
     addRefDeviceModule(server);
     addNativeServerModule(server);
 
-    const auto statistics = server.addFunctionBlock("RefFBModuleScaling");
+    server.addFunctionBlock("RefFBModuleTimeDelay");
     const auto refDevice = server.addDevice("daqref://device0");
     refDevice.setPropertyValue("NumberOfChannels", 3);
 
@@ -2646,7 +2646,7 @@ TEST_F(NativeDeviceModulesTest, Reconnection)
 
     auto fbs = device.getFunctionBlocks(search::Recursive(search::Any()));
     ASSERT_EQ(fbs.getCount(), 1u);
-    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleScaling");
+    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleTimeDelay");
 
     ASSERT_TRUE(client.getContext().getTypeManager().hasType("TestEnumType"));
 
@@ -3159,7 +3159,7 @@ TEST_F(NativeDeviceModulesTest, ReconnectionRestoreClientConfigDeviceLocked)
 
     auto fbs = client.getDevices()[0].getFunctionBlocks(search::Recursive(search::Any()));
     ASSERT_EQ(fbs.getCount(), 1u);
-    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleScaling");
+    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleTimeDelay");
 
     ASSERT_TRUE(client.getContext().getTypeManager().hasType("TestEnumType"));
 
@@ -5490,6 +5490,35 @@ TEST_F(NativeDeviceModulesTest, AddNestedFB)
     ASSERT_NO_THROW(fb.removeFunctionBlock(nestedFb));
     ASSERT_TRUE(nestedFb.isRemoved());
     ASSERT_EQ(fb.getFunctionBlocks().getCount(), 0u);
+}
+
+TEST_F(NativeDeviceModulesTest, CommonSettingsFBOverRemote)
+{
+    const auto server = CreateServerInstance();
+
+    const auto client = test_helpers::createInstance("[[none]]");
+    addNativeClientModule(client);
+
+    const auto dev = client.addDevice("daq.nd://127.0.0.1");
+    const auto group = dev.addFunctionBlock("RefFBModuleScalingGroup");
+    ASSERT_EQ(group.getFunctionBlockType().getCommonSettingsTypeId(), "RefFBModuleScalingInstance");
+    ASSERT_TRUE(group.getAvailableFunctionBlockTypes().hasKey("RefFBModuleScalingInstance"));
+
+    const auto scaling = group.addFunctionBlock("RefFBModuleScalingInstance");
+    ASSERT_FALSE(scaling.hasProperty("Scale"));
+    scaling.getInputPorts()[0].connect(dev.getChannels(search::Recursive(search::Any()))[0].getSignals()[0]);
+    group.setPropertyValue("OutputName", "remote");
+
+    const auto serverScaling = server.getFunctionBlocks()[1].getFunctionBlocks()[0];
+    const auto named = [](const FunctionBlockPtr& fb)
+    {
+        const DataDescriptorPtr descriptor = fb.getSignals()[0].getDescriptor();
+        return descriptor.assigned() && descriptor.getName() == "remote";
+    };
+    for (int i = 0; i < 500 && !(named(serverScaling) && named(scaling)); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_TRUE(named(serverScaling));
+    ASSERT_TRUE(named(scaling));
 }
 
 TEST_F(NativeDeviceModulesTest, StatisticsFunctionBlockVersion)

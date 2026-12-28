@@ -49,7 +49,7 @@ DictPtr<IString, IFunctionBlockType> RefFBModule::onGetAvailableFunctionBlockTyp
     const auto typeStatistics = Statistics::StatisticsFbImpl::CreateType(moduleInfo);
     types.set(typeStatistics.getId(), typeStatistics);
 
-    const auto typeScaling = Scaling::ScalingFbImpl::CreateType(moduleInfo);
+    const auto typeScaling = Scaling::ScalingFbImpl::CreateParentType(moduleInfo);
     types.set(typeScaling.getId(), typeScaling);
 
     const auto typeClassifier = Classifier::ClassifierFbImpl::CreateType(moduleInfo);
@@ -58,7 +58,7 @@ DictPtr<IString, IFunctionBlockType> RefFBModule::onGetAvailableFunctionBlockTyp
     const auto typeTrigger = Trigger::TriggerFbImpl::CreateType(moduleInfo);
     types.set(typeTrigger.getId(), typeTrigger);
 
-    const auto typeFFT = FFT::FFTFbImpl::CreateType(moduleInfo);
+    const auto typeFFT = FFT::FFTFbImpl::CreateParentType(moduleInfo);
     types.set(typeFFT.getId(), typeFFT);
 
     const auto typePowerReader = PowerReader::PowerReaderFbImpl::CreateType(moduleInfo);
@@ -98,9 +98,9 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
         FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Statistics::StatisticsFbImpl>(moduleInfo, context, parent, localId, config);
         return fb;
     }
-    if (id == Scaling::ScalingFbImpl::CreateType(moduleInfo).getId())
+    if (id == Scaling::ScalingFbImpl::CreateParentType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Scaling::ScalingFbImpl>(moduleInfo, context, parent, localId);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Scaling::ScalingGroupFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
     if (id == Classifier::ClassifierFbImpl::CreateType(moduleInfo).getId())
@@ -113,9 +113,9 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
         FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Trigger::TriggerFbImpl>(moduleInfo, context, parent, localId, config);
         return fb;
     }
-    if (id == FFT::FFTFbImpl::CreateType(moduleInfo).getId())
+    if (id == FFT::FFTFbImpl::CreateParentType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, FFT::FFTFbImpl>(moduleInfo, context, parent, localId);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, FFT::FFTGroupFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
     if (id == PowerReader::PowerReaderFbImpl::CreateType(moduleInfo).getId())

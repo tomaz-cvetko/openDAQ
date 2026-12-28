@@ -845,8 +845,8 @@ TEST_F(OpcuaDeviceModulesTest, DeviceDynamicFeatures)
     auto refFb = daqDevice.getFunctionBlocks()[0];
     ASSERT_THROW(daqDevice.addFunctionBlock("test_fb"), daq::GeneralErrorException);
 
-    auto scalingFb = daqDevice.addFunctionBlock("RefFBModuleScaling");
-    ASSERT_TRUE(scalingFb.assigned());
+    auto addedFb = daqDevice.addFunctionBlock("RefFBModuleTimeDelay");
+    ASSERT_TRUE(addedFb.assigned());
 
     ASSERT_NO_THROW(daqDevice.removeFunctionBlock(refFb));
 }
@@ -1178,7 +1178,7 @@ TEST_F(OpcuaDeviceModulesTest, AddedRemovedSignalsStreaming)
     addNativeClientModule(client);
     auto clientDevice = client.addDevice("daq.opcua://127.0.0.1");
 
-    const auto newFb = clientDevice.addFunctionBlock("RefFBModuleScaling");
+    const auto newFb = clientDevice.addFunctionBlock("RefFBModuleTimeDelay");
     const auto fbSignals = newFb.getSignals(search::Recursive(search::Any()));
 
     for (const auto& signal : fbSignals)

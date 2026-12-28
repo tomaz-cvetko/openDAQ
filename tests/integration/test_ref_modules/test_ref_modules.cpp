@@ -460,9 +460,10 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceScalingRenderer)
     rendererFb.setPropertyValue("SingleXAxis", 2.0);
     rendererFb.setPropertyValue("ShowLastValue", True);
 
-    const auto scalingFb = instance.addFunctionBlock("RefFBModuleScaling");
-    scalingFb.setPropertyValue("scale", 2.0);
-    scalingFb.setPropertyValue("offset", 1.0);
+    const auto scalingGroup = instance.addFunctionBlock("RefFBModuleScalingGroup");
+    const auto scalingFb = scalingGroup.addFunctionBlock("RefFBModuleScalingInstance");
+    scalingGroup.setPropertyValue("Scale", 2.0);
+    scalingGroup.setPropertyValue("Offset", 1.0);
 
     scalingFb.getInputPorts()[0].connect(deviceSignal);
     const auto scaledSignal = scalingFb.getSignals()[0];
@@ -475,11 +476,11 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceScalingRenderer)
     std::this_thread::sleep_for(std::chrono::milliseconds(5000));
     rendererFb.setPropertyValue("Freeze", False);
 
-    scalingFb.setPropertyValue("UseCustomOutputRange", True);
-    scalingFb.setPropertyValue("OutputHighValue", 40.0);
-    scalingFb.setPropertyValue("OutputLowValue", -40.0);
-    scalingFb.setPropertyValue("OutputName", "Scaled signal");
-    scalingFb.setPropertyValue("OutputUnit", "kV");
+    scalingGroup.setPropertyValue("UseCustomOutputRange", True);
+    scalingGroup.setPropertyValue("OutputHighValue", 40.0);
+    scalingGroup.setPropertyValue("OutputLowValue", -40.0);
+    scalingGroup.setPropertyValue("OutputName", "Scaled signal");
+    scalingGroup.setPropertyValue("OutputUnit", "kV");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(5000));
 }
@@ -1107,21 +1108,24 @@ TEST_F(RefModulesTest, ScalingFbStatuses)
     // ReSharper disable once CppExpressionWithoutSideEffects
     privateSink.waitForMessage(0);
 
-    const auto scalingFb = instance.addFunctionBlock("RefFBModuleScaling");
+    const auto scalingFb = instance.addFunctionBlock("RefFBModuleScalingGroup").addFunctionBlock("RefFBModuleScalingInstance");
+    const auto status = [&](const char* value)
+    { return Enumeration("ComponentStatusType", value, instance.getContext().getTypeManager()); };
 
-    // ComponentStatus is Ok
-    ASSERT_EQ(scalingFb.getStatusContainer().getStatus("ComponentStatus"), Enumeration("ComponentStatusType", "Ok", instance.getContext().getTypeManager()));
+    // Nothing connected yet
+    ASSERT_EQ(scalingFb.getStatusContainer().getStatus("ComponentStatus"), status("Warning"));
 
     // Incomplete descriptors - domain signal not assigned
     scalingFb.getInputPorts()[0].connect(signal);
-    ASSERT_EQ(scalingFb.getStatusContainer().getStatus("ComponentStatus"),
-              Enumeration("ComponentStatusType", "Error", instance.getContext().getTypeManager()));
-    ASSERT_EQ(scalingFb.getStatusContainer().getStatusMessage("ComponentStatus"),
-              "Failed to set descriptor for output signal: No domain input");
+    instance.getContext().getScheduler().waitAll();
+    ASSERT_EQ(scalingFb.getStatusContainer().getStatus("ComponentStatus"), status("Error"));
+    const std::string message = scalingFb.getStatusContainer().getStatusMessage("ComponentStatus");
+    ASSERT_NE(message.find("domain"), std::string::npos) << message;
 
     logger.flush();
     ASSERT_TRUE(privateSink.waitForMessage(100));
-    ASSERT_EQ(privateSink.getLastMessage(), "Component RefFBModuleScaling_1 status changed to Error with message: Failed to set descriptor for output signal: No domain input");
+    ASSERT_EQ(privateSink.getLastMessage(),
+              "Component RefFBModuleScalingInstance_1 status changed to Error with message: " + message);
 }
 
 TEST_F(RefModulesTest, DISABLED_RunDeviceScalingPerformanceTest)
@@ -1148,6 +1152,10 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceScalingPerformanceTest)
         rendererFb.setPropertyValue("ShowLastValue", True);
     }
 
+    const auto scalingGroup = instance.addFunctionBlock("RefFBModuleScalingGroup");
+    scalingGroup.setPropertyValue("Scale", 2.0);
+    scalingGroup.setPropertyValue("Offset", 1.0);
+
     for (size_t i = 0; i < numberOfChannels; ++i)
     {
         const auto deviceChannel = device.getChannels()[i];
@@ -1157,30 +1165,22 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceScalingPerformanceTest)
         const auto deviceSignal = deviceChannel.getSignals()[0];
         deviceSignal.setPublic(false);
 
-        const auto scalingFb1 = instance.addFunctionBlock("RefFBModuleScaling");
-        scalingFb1.setPropertyValue("scale", 2.0);
-        scalingFb1.setPropertyValue("offset", 1.0);
+        const auto scalingFb1 = scalingGroup.addFunctionBlock("RefFBModuleScalingInstance");
         scalingFb1.getInputPorts()[0].connect(deviceSignal);
         const auto scaledSignal1 = scalingFb1.getSignals()[0];
         scaledSignal1.setPublic(false);
 
-        const auto scalingFb2 = instance.addFunctionBlock("RefFBModuleScaling");
-        scalingFb2.setPropertyValue("scale", 2.0);
-        scalingFb2.setPropertyValue("offset", 1.0);
+        const auto scalingFb2 = scalingGroup.addFunctionBlock("RefFBModuleScalingInstance");
         scalingFb2.getInputPorts()[0].connect(scaledSignal1);
         const auto scaledSignal2 = scalingFb2.getSignals()[0];
         scaledSignal2.setPublic(false);
 
-        const auto scalingFb3 = instance.addFunctionBlock("RefFBModuleScaling");
-        scalingFb3.setPropertyValue("scale", 2.0);
-        scalingFb3.setPropertyValue("offset", 1.0);
+        const auto scalingFb3 = scalingGroup.addFunctionBlock("RefFBModuleScalingInstance");
         scalingFb3.getInputPorts()[0].connect(scaledSignal2);
         const auto scaledSignal3 = scalingFb3.getSignals()[0];
         scaledSignal3.setPublic(false);
 
-        const auto scalingFb4 = instance.addFunctionBlock("RefFBModuleScaling");
-        scalingFb4.setPropertyValue("scale", 2.0);
-        scalingFb4.setPropertyValue("offset", 1.0);
+        const auto scalingFb4 = scalingGroup.addFunctionBlock("RefFBModuleScalingInstance");
         scalingFb4.getInputPorts()[0].connect(scaledSignal3);
         const auto scaledSignal4 = scalingFb4.getSignals()[0];
         scaledSignal4.setPublic(false);

@@ -48,7 +48,7 @@ TEST_F(ComponentsTest, ComponentStatuses)
 {
     auto instance = docs_test_helpers::setupInstance();
 
-    const auto scalingFb = instance.addFunctionBlock("RefFBModuleScaling");
+    const auto scalingFb = instance.addFunctionBlock("RefFBModuleScalingGroup");
     auto statuses = scalingFb.getStatusContainer().getStatuses();
 
     auto status = scalingFb.getStatusContainer().getStatus("ComponentStatus");
