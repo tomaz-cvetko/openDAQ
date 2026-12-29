@@ -674,7 +674,8 @@ TEST_F(PowerReaderTest, InvalidateVoltageSignal)
     std::vector<int64_t> time2(samplesToRead2);
 
 
-    // Catch gap detected event
+    // The output lost its descriptor while the voltage was rejected and got it back, then the gap follows
+    for (const auto& eventId : {event_packet_id::DATA_DESCRIPTOR_CHANGED, event_packet_id::DATA_DESCRIPTOR_CHANGED, event_packet_id::IMPLICIT_DOMAIN_GAP_DETECTED})
     {
         constexpr size_t samplesToRead = 1;
         std::vector<double> data(samplesToRead);
@@ -683,7 +684,7 @@ TEST_F(PowerReaderTest, InvalidateVoltageSignal)
         SizeT count = samplesToRead;
         auto status = reader.readWithDomain(data.data(), time.data(), &count, 10000);
         ASSERT_EQ(status.getReadStatus(), ReadStatus::Event);
-        ASSERT_EQ(status.getEventPacket().getEventId(), event_packet_id::IMPLICIT_DOMAIN_GAP_DETECTED);
+        ASSERT_EQ(status.getEventPacket().getEventId(), eventId);
     }
 
     SizeT count2 = samplesToRead2;
@@ -793,11 +794,11 @@ TEST_F(PowerReaderTestStatus, StatisticsStatusException1)
     fb.getInputPorts()[0].connect(signal);
     fb.getInputPorts()[1].connect(signal);
 
-    // The block rejects a voltage in G; the voltage port is the pinned main input, so the block is in error
+    // The block rejects a voltage in G; it needs both inputs, so it is in error
     context.getScheduler().waitAll();
     ASSERT_EQ(fb.getStatusContainer().getStatus("ComponentStatus"),
               Enumeration("ComponentStatusType", "Error", context.getTypeManager()));
-    ASSERT_EQ(fb.getStatusContainer().getStatusMessage("ComponentStatus"), "Voltage: value descriptor rejected by the owner");
+    ASSERT_EQ(fb.getStatusContainer().getStatusMessage("ComponentStatus"), "Voltage: the unit must be V");
 }
 
 // Power is computed from scalar samples only: a vector current makes the block invalid
@@ -829,7 +830,7 @@ TEST_F(PowerReaderTestStatus, VectorInputIsRejected)
     context.getScheduler().waitAll();
     ASSERT_EQ(fb.getStatusContainer().getStatus("ComponentStatus"),
               Enumeration("ComponentStatusType", "Error", context.getTypeManager()));
-    ASSERT_EQ(fb.getStatusContainer().getStatusMessage("ComponentStatus"), "Current: value descriptor rejected by the owner");
+    ASSERT_EQ(fb.getStatusContainer().getStatusMessage("ComponentStatus"), "Current: arrays are not supported");
 }
 
 TEST_F(PowerReaderTest, StatisticsStatusConnectedSignals)

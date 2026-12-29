@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2025 openDAQ d.o.o.
+ * Copyright 2022-2026 openDAQ d.o.o.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,50 +15,40 @@
  */
 
 #pragma once
-#include <opendaq/function_block_type_factory.h>
-#include <opendaq/signal_config_ptr.h>
+#include <opendaq/processing_fb_impl.h>
 #include <ref_fb_module/common.h>
-#include <reader_fb_base/reader_fb_base.h>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
 
 namespace PowerReader
 {
 
-// Multiplies a voltage and a current input. It needs both, so it waits out errors; the voltage port is the pinned main
-// input, and a voltage signal in another unit than volts makes the reader invalid
-class PowerReaderFbImpl final : public reader_fb_base::ReaderFbBase<>
+struct PowerReaderSettings
+{
+    double voltageScale;
+    double voltageOffset;
+    double currentScale;
+    double currentOffset;
+    double customHighValue;
+    double customLowValue;
+    bool useCustomOutputRange;
+
+    void declare(const SettingsBinder& bind);
+};
+
+// Multiplies a voltage and a current input; a voltage signal in another unit than volts is an error
+class PowerReaderFbImpl final : public ProcessingFb<PowerReaderSettings>
 {
 public:
-    explicit PowerReaderFbImpl(const ModuleInfoPtr& moduleInfo,
-                               const ContextPtr& ctx,
-                               const ComponentPtr& parent,
-                               const StringPtr& localId);
+    explicit PowerReaderFbImpl(const FbArgs& args);
 
     static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
 
 private:
-    bool accepts(const ComponentPtr& input, const DataDescriptorPtr& descriptor) override;
-    void processAndSend(SizeT count, Int packetOffset) override;
-    void rebuildOutputDescriptor() override;
+    void configure(FbSetup& setup) override;
+    void process(const FbSamples& samples) override;
 
-    void initProperties();
-    void propertyChanged(bool rebuild);
-    void readProperties();
     RangePtr valueRange(const DataDescriptorPtr& voltage, const DataDescriptorPtr& current) const;
-
-    InputPortConfigPtr voltageInputPort;
-    InputPortConfigPtr currentInputPort;
-    SignalConfigPtr powerSignal;
-    SignalConfigPtr powerDomainSignal;
-
-    Float voltageScale = 1;
-    Float voltageOffset = 0;
-    Float currentScale = 1;
-    Float currentOffset = 0;
-    Float powerHighValue = 10;
-    Float powerLowValue = -10;
-    Bool useCustomOutputRange = false;
 };
 
 }
