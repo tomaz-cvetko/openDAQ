@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -68,6 +69,13 @@ public:
             throw std::invalid_argument(fmt::format("The hop ({}) must not be larger than the window ({})", this->hop, window));
     }
 
+    // The sample of its window that gives an output sample its time: 0 the first (default), size - 1 the newest
+    void setOutputTime(SizeT sample) { timeSample = sample; }
+
+    // Starts the first window at the first sample. By default it waits until the output times are multiples of the hop, up
+    // to one hop. Without the wait, a block that reads outputs started at different times usually can't align them
+    void startAtOnce() { atOnce = true; }
+
     // Input samples the buffer of each input holds, at least a window. More queued data takes several process calls
     void setBuffer(SizeT samples) { buffer = samples; }
 
@@ -81,6 +89,9 @@ public:
         rejected.push_back(fmt::format("{}: {}", inputList[slot].port.getLocalId(), reason));
     }
 
+    // The block runs, with this text in its status until the next configure
+    void warn(const std::string& text) { warnings.push_back(text); }
+
 private:
     template <typename, typename...>
     friend class ProcessingFb;
@@ -89,8 +100,11 @@ private:
     DataDescriptorPtr domainDescriptor;
     std::vector<DataDescriptorPtr> outputs;
     std::vector<std::string> rejected;
+    std::vector<std::string> warnings;
     SizeT window = 1;
     SizeT hop = 1;
+    SizeT timeSample = 0;
+    bool atOnce = false;
     SizeT buffer = 0;  // 0: chosen by the base
     bool ownBuffers = false;
 };
@@ -126,8 +140,13 @@ public:
         return static_cast<T*>(out[index]);
     }
 
-    Int tick(SizeT row) const { return firstTick + static_cast<Int>(row) * rowTicks; }  // relative to the domain rule's start
+    // Time of the first sample in the window, relative to the domain rule's start
+    Int tick(SizeT row) const { return firstTick + static_cast<Int>(row) * rowTicks; }
     SizeT inputCount() const { return in.size(); }
+
+    // The block runs, with this text in its status until another warning, clearWarning or the next configure
+    void warn(const std::string& text) const { warning = text; }
+    void clearWarning() const { warning = std::string(); }
 
 private:
     template <typename, typename...>
@@ -142,6 +161,7 @@ private:
     std::vector<SizeT> sampleSizes;
     std::vector<SizeT> elementCounts;
     std::vector<void*> out;
+    mutable std::optional<std::string> warning;  // unset: unchanged
 };
 
 // Experimental: the API may change between releases
@@ -193,7 +213,8 @@ protected:
     // until the next call. Runs after either changed, while at least one input is read
     virtual void configure(FbSetup& setup) = 0;
 
-    // Writes `samples.count()` samples to every output. Throwing stops the block as in configure
+    // Writes `samples.count()` samples to every output. Throwing stops the block as in configure. To keep running, catch the
+    // exception here, write a value such as NaN and call `samples.warn`
     virtual void process(const FbSamples& samples) = 0;
 
     // Called before every read after useOwnBuffers. Sets where the next samples of each input that is not left out go, and
@@ -384,7 +405,7 @@ private:
             return;
         if (!aligned)
         {
-            const SizeT skip = samplesToGrid(offset);
+            const SizeT skip = atOnce ? 0 : samplesToGrid(offset);
             if (skip >= count)
                 return;
             count -= skip;
@@ -414,12 +435,12 @@ private:
                 std::memmove(slots[i].at(0), slots[i].at(first), count * slots[i].sampleSize);
     }
 
-    // Windows start on multiples of the hop counted from the domain origin. Counted from the first sample instead, two
+    // Output times are multiples of the hop counted from the domain origin. Counted from the first sample instead, two
     // blocks that start at different times get grids no reader can align
     SizeT samplesToGrid(Int offset) const
     {
         const Int hopSamples = static_cast<Int>(hop);
-        const Int sample = (offset + gridStart) / inputDelta;
+        const Int sample = (offset + gridStart) / inputDelta + static_cast<Int>(timeSample);
         return static_cast<SizeT>(((-sample) % hopSamples + hopSamples) % hopSamples);
     }
 
@@ -441,7 +462,7 @@ private:
         DataPacketPtr domainPacket;
         std::vector<DataPacketPtr> packets;
         if (!outputs.empty())
-            domainPacket = DataPacket(domainSignal.getDescriptor(), rows, carriedTick);
+            domainPacket = DataPacket(domainSignal.getDescriptor(), rows, carriedTick + static_cast<Int>(timeSample) * inputDelta);
         for (const auto& output : outputs)
         {
             packets.push_back(DataPacketWithDomain(domainPacket, output.getDescriptor(), rows));
@@ -463,6 +484,11 @@ private:
             domainSignal.sendPacket(domainPacket);
         for (SizeT i = 0; i < outputs.size(); ++i)
             outputs[i].sendPacket(packets[i]);
+        if (samples.warning.has_value() && *samples.warning != processWarning)
+        {
+            processWarning = *samples.warning;
+            report();
+        }
         return true;
     }
 
@@ -509,12 +535,14 @@ private:
         running = false;
         if (!reader.assigned())
             return;
+        setupWarnings.clear();
+        processWarning.clear();
         FbSetup setup;
         for (const auto& slot : slots)
             setup.inputList.push_back(slot.input);
         const auto isRead = [](const FbSetup::Input& input) { return input.descriptor.assigned(); };
         if (std::none_of(setup.inputList.begin(), setup.inputList.end(), isRead))
-            return report({});
+            return report();
 
         setup.domainDescriptor = inputDomain;
         setup.outputs.resize(outputs.size());
@@ -531,13 +559,18 @@ private:
             return fail(e.what());
         }
         running = true;
-        report(setup.rejected);
+        setupWarnings = std::move(setup.rejected);
+        setupWarnings.insert(setupWarnings.end(), setup.warnings.begin(), setup.warnings.end());
+        report();
     }
 
     void apply(const FbSetup& setup)
     {
         if (setup.ownBuffers && setup.window != 1)
             throw std::invalid_argument("A block with its own buffers cuts its own windows");
+        if (setup.timeSample >= setup.window)
+            throw std::invalid_argument(
+                fmt::format("The output time (sample {}) must be inside the window ({})", setup.timeSample, setup.window));
         if (setup.buffer != 0 && setup.buffer < setup.window)
             throw std::invalid_argument(
                 fmt::format("The buffer ({}) must hold at least the window ({})", setup.buffer, setup.window));
@@ -545,10 +578,13 @@ private:
         std::vector<bool> nowAccepted;
         for (const auto& input : setup.inputList)
             nowAccepted.push_back(input.descriptor.assigned());
-        if (setup.window != window || setup.hop != hop || setup.ownBuffers != ownBuffers || nowAccepted != accepted)
+        if (setup.window != window || setup.hop != hop || setup.timeSample != timeSample || setup.atOnce != atOnce ||
+            setup.ownBuffers != ownBuffers || nowAccepted != accepted)
             restartWindows();
         window = setup.window;
         hop = setup.hop;
+        timeSample = setup.timeSample;
+        atOnce = setup.atOnce;
         ownBuffers = setup.ownBuffers;
         accepted = std::move(nowAccepted);
         allocateBuffers(setup.buffer);
@@ -617,7 +653,7 @@ private:
         this->setComponentStatusWithMessage(ComponentStatus::Error, message);
     }
 
-    void report(const std::vector<std::string>& rejected)
+    void report()
     {
         if (slots.empty())
             return this->setComponentStatusWithMessage(ComponentStatus::Warning, "No signals connected!");
@@ -633,10 +669,12 @@ private:
             if (onlyDisconnected)
                 level = ComponentStatus::Warning;
         }
-        if (!rejected.empty())
+        for (const auto& warning : {joined(setupWarnings), processWarning})
         {
+            if (warning.empty())
+                continue;
             level = ComponentStatus::Warning;
-            message += (message.empty() ? "" : "; ") + joined(rejected);
+            message += (message.empty() ? "" : "; ") + warning;
         }
         this->setComponentStatusWithMessage(level, message);
     }
@@ -691,11 +729,16 @@ private:
     bool aligned = false;  // the next sample continues the window grid
     SizeT window = 1;
     SizeT hop = 1;
+    SizeT timeSample = 0;  // the sample of a window that gives its output the time
+    bool atOnce = false;
     SizeT capacity = 1;  // samples each slot's buffer holds
     bool ownBuffers = false;
     std::vector<void*> targets;
     SizeT carried = 0;  // samples kept at the front of every slot for the next window
     Int carriedTick = 0;
+
+    std::vector<std::string> setupWarnings;  // what configure rejected or warned about
+    std::string processWarning;
 
     InputPortConfigPtr freePort;
     std::string portPrefix;

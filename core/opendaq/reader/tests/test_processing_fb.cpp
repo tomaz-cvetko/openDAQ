@@ -477,6 +477,105 @@ private:
     }
 };
 
+struct TimedSettings
+{
+    SizeT window;
+    SizeT hop;
+    SizeT time;
+    bool atOnce;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(window, IntProperty("Window", 4));
+        bind(hop, IntProperty("Hop", 4));
+        bind(time, IntProperty("Time", 0));
+        bind(atOnce, BoolProperty("AtOnce", False));
+    }
+};
+
+// The first sample of each window
+class TimedFb final : public ProcessingFb<TimedSettings>
+{
+public:
+    explicit TimedFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Timed", "Timed", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Output"})
+    {
+    }
+
+    std::vector<Int> windowTicks;
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, setup.inputs()[0].descriptor);
+        setup.setOutputTime(settings.time);
+        setup.setWindow(settings.window, settings.hop);
+        if (settings.atOnce)
+            setup.startAtOnce();
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT row = 0; row < samples.count(); ++row)
+        {
+            windowTicks.push_back(samples.tick(row));
+            samples.output()[row] = samples.window(row)[0];
+        }
+    }
+};
+
+struct RootSettings
+{
+    bool handles;
+    void declare(const SettingsBinder& bind) { bind(handles, BoolProperty("Handles", True)); }
+};
+
+// Square root; handles its own exception for negative numbers. 100 clears the warning
+class RootFb final : public ProcessingFb<RootSettings>
+{
+public:
+    explicit RootFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Root", "Root", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Output"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, float64());
+        if (!setup.inputs()[0].descriptor.getValueRange().assigned())
+            setup.warn("no value range");
+    }
+
+    static double root(double value)
+    {
+        if (value < 0)
+            throw std::domain_error("negative");
+        return std::sqrt(value);
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT i = 0; i < samples.count(); ++i)
+        {
+            const double in = samples.input()[i];
+            if (in == 100)
+                samples.clearWarning();
+            try
+            {
+                samples.output()[i] = root(in);
+            }
+            catch (const std::domain_error& e)
+            {
+                if (!settings.handles)
+                    throw;
+                samples.output()[i] = std::nan("");
+                samples.warn(fmt::format("{}: {}", e.what(), in));
+            }
+        }
+    }
+};
+
 struct Source
 {
     SignalConfigPtr value;
@@ -1200,6 +1299,136 @@ TEST_F(ProcessingFbTest, SelectionsAndEnumerationsBindToAnEnum)
     ASSERT_EQ(selected, Mode::Mean);
     ASSERT_EQ(enumerated, Mode::Mean);
     ASSERT_EQ(calls, 2);
+}
+
+TEST_F(ProcessingFbTest, OutputTimeIsTheChosenSampleOfTheWindow)
+{
+    const auto fb = create<TimedFb>();
+    fb.setPropertyValue("Hop", 1);
+    fb.setPropertyValue("Time", 3);
+    Source source(context, "s", number().build(), 1000, LinearDataRule(10, 5));
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(100, {0, 1, 2, 3, 4});
+    wait();
+    source.send<double>(150, {5});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{0, 1, 2}));
+    EXPECT_EQ(sink.ticks, (Ticks{135, 145, 155}));
+    EXPECT_EQ(static_cast<TimedFb*>(fb.getObject())->windowTicks, (Ticks{100, 110, 120}));
+}
+
+TEST_F(ProcessingFbTest, OutputTimeOutsideTheWindowIsAnError)
+{
+    const auto fb = create<TimedFb>();
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    fb.setPropertyValue("Time", 4);
+    wait();
+    EXPECT_EQ(message(fb), "The output time (sample 4) must be inside the window (4)");
+    fb.setPropertyValue("Time", 3);
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+}
+
+TEST_F(ProcessingFbTest, OutputsTimedByDifferentSamplesAlign)
+{
+    const auto first = create<TimedFb>();
+    const auto newest = create<TimedFb>();
+    newest.setPropertyValue("Time", 3);
+    Source source(context, "s", number().build());
+    first.getInputPorts()[0].connect(source.value);
+    newest.getInputPorts()[0].connect(source.value);
+    const auto sum = create<SumFb>();
+    wait();
+    sum.getInputPorts()[0].connect(first.getSignals()[0]);
+    sum.getInputPorts()[1].connect(newest.getSignals()[0]);
+    wait();
+    Sink sink(context, sum.getSignals()[0]);
+    source.send<double>(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+    wait();
+    sink.take();
+    EXPECT_EQ(status(sum), "Ok") << message(sum);
+    EXPECT_EQ(sink.values, (V{5, 13}));  // the windows from 4 and 1, and from 8 and 5
+    EXPECT_EQ(sink.ticks, (Ticks{4, 8}));
+}
+
+TEST_F(ProcessingFbTest, StartsAtTheFirstSampleWhenAsked)
+{
+    const auto fb = create<TimedFb>();
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    const auto next = create<ScaleFb>();
+    fb.setPropertyValue("AtOnce", True);
+    next.getInputPorts()[0].connect(fb.getSignals()[0]);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    Sink nextSink(context, next.getSignals()[0]);
+    source.send<double>(3, {3, 4, 5, 6, 7, 8, 9, 10});
+    wait();
+    source.send<double>(101, {101, 102, 103, 104});  // a gap, to another remainder of the hop
+    wait();
+    fb.setPropertyValue("AtOnce", False);
+    source.send<double>(105, {105, 106, 107, 108, 109, 110, 111});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{3, 7, 101, 108}));
+    EXPECT_EQ(sink.ticks, (Ticks{3, 7, 101, 108}));
+    nextSink.take();
+    EXPECT_EQ(status(next), "Ok") << message(next);
+    EXPECT_EQ(nextSink.values, sink.values);
+    EXPECT_EQ(nextSink.ticks, sink.ticks);
+}
+
+TEST_F(ProcessingFbTest, WarningsLeaveTheBlockRunning)
+{
+    const auto fb = create<RootFb>();
+    Source source(context, "s", float64());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(status(fb), "Warning");
+    EXPECT_EQ(message(fb), "no value range");
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {4, -1, -2});
+    wait();
+    EXPECT_EQ(status(fb), "Warning");
+    EXPECT_EQ(message(fb), "no value range; negative: -2");
+    source.send<double>(3, {-3});
+    wait();
+    EXPECT_EQ(message(fb), "no value range; negative: -3");
+    source.send<double>(4, {9});
+    wait();
+    EXPECT_EQ(message(fb), "no value range; negative: -3");
+    source.send<double>(5, {100});
+    wait();
+    EXPECT_EQ(message(fb), "no value range");
+
+    source.value.setDescriptor(number().build());
+    wait();
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    sink.take();
+    ASSERT_EQ(sink.values.size(), 6u);
+    EXPECT_EQ(sink.values[0], 2);
+    EXPECT_TRUE(std::isnan(sink.values[1]) && std::isnan(sink.values[2]) && std::isnan(sink.values[3]));
+    EXPECT_EQ(sink.values[4], 3);
+}
+
+TEST_F(ProcessingFbTest, AProcessWarningEndsWithConfigureAndAnErrorReplacesIt)
+{
+    const auto fb = create<RootFb>();
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    source.send<double>(0, {-1});
+    wait();
+    EXPECT_EQ(message(fb), "negative: -1");
+    fb.setPropertyValue("Handles", False);
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    source.send<double>(1, {-1});
+    wait();
+    EXPECT_EQ(status(fb), "Error");
+    EXPECT_EQ(message(fb), "negative");
 }
 
 TEST_F(ProcessingFbTest, RemovedWhileDataFlows)
