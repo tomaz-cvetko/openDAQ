@@ -49,7 +49,7 @@ public:
 
 private:
     void configure(FbSetup& setup) override;
-    void process(const FbBlock& block) override;
+    void process(const FbSamples& samples) override;
 };
 
 using ScalingGroupFbImpl = CommonSettingsFb<ScalingFbImpl>;

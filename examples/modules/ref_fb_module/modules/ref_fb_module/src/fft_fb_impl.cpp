@@ -64,14 +64,14 @@ void FFTFbImpl::configure(FbSetup& setup)
     spectrum.resize(size);
 }
 
-void FFTFbImpl::process(const FbBlock& block)
+void FFTFbImpl::process(const FbSamples& samples)
 {
     const SizeT lines = settings.lineCount;
     const double size = static_cast<double>(time.size());
-    double* out = block.output();
-    for (SizeT row = 0; row < block.count(); ++row)
+    double* out = samples.output();
+    for (SizeT row = 0; row < samples.count(); ++row)
     {
-        const double* in = block.window(row);
+        const double* in = samples.window(row);
         for (SizeT i = 0; i < time.size(); ++i)
             time[i] = {static_cast<float>(in[i]), 0.0f};
         kiss_fft(plan.get(), time.data(), spectrum.data());

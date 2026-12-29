@@ -68,15 +68,24 @@ public:
         object.getOnEndUpdate() += [changed = this->changed](PropertyObjectPtr&, EndUpdateEventArgsPtr&) { (*changed)(); };
     }
 
+    // Numbers, booleans, strings and enums. An enum takes a selection's index or an enumeration's integer value
     template <typename T>
     void operator()(T& member, const PropertyPtr& property) const
     {
+        (*this)(member, property, convert<T>);
+    }
+
+    // `parse` makes the member from the property's value, such as a struct or a list
+    template <typename T, typename Parse>
+    void operator()(T& member, const PropertyPtr& property, Parse parse) const
+    {
         object.addProperty(property);
-        member = convert<T>(object.getPropertyValue(property.getName()));
+        member = parse(object.getPropertyValue(property.getName()));
         object.getOnPropertyValueWrite(property.getName()) +=
-            [&member, changed = changed](PropertyObjectPtr&, PropertyValueEventArgsPtr& args)
+            [&member, parse = std::make_shared<Parse>(std::move(parse)), changed = changed](PropertyObjectPtr&,
+                                                                                            PropertyValueEventArgsPtr& args)
         {
-            member = convert<T>(args.getValue());
+            member = (*parse)(args.getValue());
             if (!args.getIsUpdating())
                 (*changed)();
         };

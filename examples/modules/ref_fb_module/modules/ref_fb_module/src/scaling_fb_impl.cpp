@@ -59,11 +59,11 @@ void ScalingFbImpl::configure(FbSetup& setup)
     setup.setOutput(0, builder.build());
 }
 
-void ScalingFbImpl::process(const FbBlock& block)
+void ScalingFbImpl::process(const FbSamples& samples)
 {
-    const double* in = block.input();
-    double* out = block.output();
-    for (SizeT i = 0; i < block.count(); ++i)
+    const double* in = samples.input();
+    double* out = samples.output();
+    for (SizeT i = 0; i < samples.count(); ++i)
         out[i] = settings.scale * in[i] + settings.offset;
 }
 

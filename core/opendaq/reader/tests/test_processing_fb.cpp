@@ -11,8 +11,11 @@
 #include <opendaq/signal_factory.h>
 #include <opendaq/work_factory.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <future>
 #include <memory>
 #include <thread>
@@ -64,10 +67,10 @@ private:
                             .build());
     }
 
-    void process(const FbBlock& block) override
+    void process(const FbSamples& samples) override
     {
-        for (SizeT i = 0; i < block.count(); ++i)
-            block.output()[i] = settings.scale * block.input()[i] + settings.offset;
+        for (SizeT i = 0; i < samples.count(); ++i)
+            samples.output()[i] = settings.scale * samples.input()[i] + settings.offset;
     }
 };
 
@@ -119,13 +122,13 @@ private:
                             .build());
     }
 
-    void process(const FbBlock& block) override
+    void process(const FbSamples& samples) override
     {
-        double* sum = block.output();
-        std::fill_n(sum, block.count(), 0.0);
-        for (SizeT slot = 0; slot < block.inputCount(); ++slot)
-            if (const double* in = block.input(slot))
-                for (SizeT i = 0; i < block.count(); ++i)
+        double* sum = samples.output();
+        std::fill_n(sum, samples.count(), 0.0);
+        for (SizeT slot = 0; slot < samples.inputCount(); ++slot)
+            if (const double* in = samples.input(slot))
+                for (SizeT i = 0; i < samples.count(); ++i)
                     sum[i] += in[i];
     }
 };
@@ -179,11 +182,11 @@ private:
         setup.setWindow(settings.blockSize, settings.blockSize - settings.blockSize * settings.overlap / 100);
     }
 
-    void process(const FbBlock& block) override
+    void process(const FbSamples& samples) override
     {
-        for (SizeT row = 0; row < block.count(); ++row)
+        for (SizeT row = 0; row < samples.count(); ++row)
         {
-            const double* in = block.window(row);
+            const double* in = samples.window(row);
             double sum = 0;
             double squares = 0;
             for (SizeT i = 0; i < settings.blockSize; ++i)
@@ -191,8 +194,8 @@ private:
                 sum += in[i];
                 squares += in[i] * in[i];
             }
-            block.output(0)[row] = sum / static_cast<double>(settings.blockSize);
-            block.output(1)[row] = std::sqrt(squares / static_cast<double>(settings.blockSize));
+            samples.output(0)[row] = sum / static_cast<double>(settings.blockSize);
+            samples.output(1)[row] = std::sqrt(squares / static_cast<double>(settings.blockSize));
         }
     }
 };
@@ -220,14 +223,257 @@ private:
         setup.setWindow(3, 1);
     }
 
-    void process(const FbBlock& block) override
+    void process(const FbSamples& samples) override
     {
-        for (SizeT i = 0; i < block.count(); ++i)
+        for (SizeT i = 0; i < samples.count(); ++i)
         {
-            if (block.window(i)[2] > settings.limit)
+            if (samples.window(i)[2] > settings.limit)
                 throw std::runtime_error("over the limit");
-            block.output()[i] = block.window(i)[2];
+            samples.output()[i] = samples.window(i)[2];
         }
+    }
+};
+
+DataDescriptorPtr float64()
+{
+    return DataDescriptorBuilder().setSampleType(SampleType::Float64).build();
+}
+
+// The sum of two samples, for each element
+class ArrayFb final : public ProcessingFb<>
+{
+public:
+    explicit ArrayFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Array", "Array", "", FunctionBlockInputPolicy::Fixed, nullptr),
+                       args,
+                       {"Input"},
+                       {"Output"},
+                       FbReading{SampleType::Float64, true})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, DataDescriptorBuilderCopy(setup.inputs()[0].descriptor).setSampleType(SampleType::Float64).build());
+        setup.setWindow(2, 1);
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        const SizeT elements = samples.elements();
+        double* out = samples.output();
+        for (SizeT row = 0; row < samples.count(); ++row)
+            for (SizeT i = 0; i < elements; ++i)
+                *out++ = samples.window(row)[i] + samples.window(row)[elements + i];
+    }
+};
+
+struct Point
+{
+    std::int32_t x;
+    std::int32_t y;
+    std::int32_t z;
+};
+
+// Reads a struct or a complex number as it is
+class OwnTypeFb final : public ProcessingFb<>
+{
+public:
+    explicit OwnTypeFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("OwnType", "OwnType", "", FunctionBlockInputPolicy::Fixed, nullptr),
+                       args,
+                       {"Input"},
+                       {"Output"},
+                       FbReading{SampleType::Undefined,
+                                 false,
+                                 [](const DataDescriptorPtr& value) { return value.getSampleType() != SampleType::Int8; }})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        type = setup.inputs()[0].descriptor.getSampleType();
+        setup.setOutput(0, float64());
+        setup.setWindow(2, 1);
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT row = 0; row < samples.count(); ++row)
+        {
+            if (type == SampleType::Struct)
+                samples.output()[row] = samples.window<Point>(row)[0].x + samples.window<Point>(row)[1].z;
+            else
+                samples.output()[row] = samples.window<std::complex<float>>(row)[1].imag();
+        }
+    }
+
+    SampleType type = SampleType::Undefined;
+};
+
+struct BufferSettings
+{
+    SizeT buffer;
+    SizeT window;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(buffer, IntProperty("Buffer", 4));
+        bind(window, IntProperty("Window", 2));
+    }
+};
+
+// The last sample of each window; notes the calls it gets
+class FixedBufferFb final : public ProcessingFb<BufferSettings>
+{
+public:
+    explicit FixedBufferFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("FixedBuffer", "FixedBuffer", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Output"})
+    {
+    }
+
+    SizeT largestCall = 0;
+    std::vector<const double*> buffers;
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, float64());
+        setup.setWindow(settings.window, 1);
+        setup.setBuffer(settings.buffer);
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        largestCall = std::max(largestCall, samples.count() + settings.window - 1);
+        if (std::find(buffers.begin(), buffers.end(), samples.input()) == buffers.end())
+            buffers.push_back(samples.input());
+        for (SizeT row = 0; row < samples.count(); ++row)
+            samples.output()[row] = samples.window(row)[settings.window - 1];
+    }
+};
+
+struct RingSettings
+{
+    SizeT size;
+    SizeT window;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(size, IntProperty("Size", 5));
+        bind(window, IntProperty("Window", 1));
+    }
+};
+
+// Per input a circular buffer the base reads into. The output is the sum over the inputs of their last three samples
+class RingFb final : public ProcessingFb<RingSettings>
+{
+public:
+    explicit RingFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Ring", "Ring", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"A", "B"}, {"Sum"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, float64());
+        setup.setWindow(settings.window);
+        setup.useOwnBuffers();
+        for (auto& ring : rings)
+            ring.assign(settings.size, 0);
+        next = 0;
+        filled = 0;
+    }
+
+    SizeT provideBuffers(SizeT, std::vector<void*>& targets) override
+    {
+        if (settings.size == 0)
+            return 0;
+        for (SizeT i = 0; i < rings.size(); ++i)
+            targets[i] = &rings[i][next];
+        // Leaves the two samples before the new ones, which the first new sample still needs
+        return std::min(settings.size - next, settings.size - 2);
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        if (samples.restarted())
+            filled = 0;
+        for (SizeT row = 0; row < samples.count(); ++row)
+        {
+            filled = std::min<SizeT>(filled + 1, 3);
+            double sum = 0;
+            for (const auto& ring : rings)
+                for (SizeT back = 0; back < filled; ++back)
+                    sum += ring[(next + row + settings.size - back) % settings.size];
+            samples.output()[row] = sum;
+        }
+        next = (next + samples.count()) % settings.size;
+    }
+
+    std::array<std::vector<double>, 2> rings;
+    SizeT next = 0;
+    SizeT filled = 0;
+};
+
+// Copies the only input in volts through its own buffer
+class OwnBufferSumFb final : public ProcessingFb<>
+{
+public:
+    explicit OwnBufferSumFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("OwnSum", "OwnSum", "", FunctionBlockInputPolicy::OneAlwaysEmpty, nullptr), args, {"In"}, {"Output"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        for (SizeT i = 0; i < setup.inputs().size(); ++i)
+        {
+            if (const auto descriptor = setup.inputs()[i].descriptor; descriptor.assigned() && descriptor.getUnit() != Unit("V"))
+                setup.reject(i, "not in volts");
+            else
+                volts = i;
+        }
+        setup.setOutput(0, float64());
+        setup.useOwnBuffers();
+    }
+
+    SizeT provideBuffers(SizeT, std::vector<void*>& targets) override
+    {
+        targets[volts] = memory.data();
+        return memory.size();
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        std::copy_n(memory.data(), samples.count(), samples.output());
+    }
+
+    std::array<double, 3> memory{};
+    SizeT volts = 0;
+};
+
+class ForgetfulFb final : public ProcessingFb<>
+{
+public:
+    explicit ForgetfulFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Forgetful", "Forgetful", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Output"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, float64());
+        setup.useOwnBuffers();
+    }
+
+    void process(const FbSamples&) override
+    {
     }
 };
 
@@ -725,6 +971,235 @@ TEST_F(ProcessingFbTest, ReconnectsAfterADisconnect)
         wait();
         EXPECT_EQ(status(fb), "Warning");
     }
+}
+
+TEST_F(ProcessingFbTest, ArraysAreConvertedAndWindowed)
+{
+    const auto fb = create<ArrayFb>();
+    Source source(context, "s",
+                  number(SampleType::Int16).setDimensions(List<IDimension>(Dimension(LinearDimensionRule(1, 0, 3)))).build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    ASSERT_EQ(status(fb), "Ok");
+    Sink sink(context, fb.getSignals()[0]);
+
+    using Row = std::array<std::int16_t, 3>;
+    source.send<Row>(0, {Row{1, 2, 3}, Row{10, 20, 30}, Row{100, 200, 300}});
+    source.send<Row>(3, {Row{1000, 2000, 3000}});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{11, 22, 33, 110, 220, 330, 1100, 2200, 3300}));
+    EXPECT_EQ(sink.ticks, (Ticks{0, 1, 2}));
+
+    source.value.setDescriptor(number().build());
+    source.send<double>(4, {1, 2});
+    wait();
+    sink.values.clear();
+    sink.take();
+    EXPECT_EQ(sink.values, V{3});
+}
+
+TEST_F(ProcessingFbTest, StructsAndComplexNumbersAreReadAsTheyAre)
+{
+    const auto fb = create<OwnTypeFb>();
+    const auto field = [](const char* name) { return DataDescriptorBuilder().setSampleType(SampleType::Int32).setName(name).build(); };
+    const auto point = DataDescriptorBuilder()
+                           .setSampleType(SampleType::Struct)
+                           .setName("Point")
+                           .setStructFields(List<IDataDescriptor>(field("x"), field("y"), field("z")))
+                           .build();
+    Source source(context, "s", point);
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    ASSERT_EQ(status(fb), "Ok") << message(fb);
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<Point>(0, {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}});
+    wait();
+    source.value.setDescriptor(number(SampleType::ComplexFloat32).build());
+    source.send<std::complex<float>>(3, {{1, 2}, {3, 4}});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{7, 13, 4}));
+
+    source.value.setDescriptor(number(SampleType::Int8).build());
+    wait();
+    EXPECT_EQ(status(fb), "Error");
+    source.value.setDescriptor(DataDescriptorBuilder().setSampleType(SampleType::Binary).build());
+    wait();
+    EXPECT_EQ(status(fb), "Error");
+}
+
+TEST_F(ProcessingFbTest, StructsNeedTheirOwnReadType)
+{
+    const auto fb = create<ScaleFb>();
+    Source source(context, "s", number(SampleType::ComplexFloat64).build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(status(fb), "Error");
+}
+
+TEST_F(ProcessingFbTest, FixedBufferIsNeitherGrownNorMoved)
+{
+    const auto fb = create<FixedBufferFb>();
+    auto* impl = static_cast<FixedBufferFb*>(fb.getObject());
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+    source.send<double>(10, {10});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}));
+    EXPECT_EQ(sink.ticks, (Ticks{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}));
+    EXPECT_EQ(impl->largestCall, 4u);
+    EXPECT_EQ(impl->buffers.size(), 1u);
+}
+
+TEST_F(ProcessingFbTest, AnotherBufferSizeKeepsTheOverlap)
+{
+    const auto fb = create<FixedBufferFb>();
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {0, 1, 2});
+    wait();
+    fb.setPropertyValue("Buffer", 100);
+    source.send<double>(3, {3, 4});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.ticks, (Ticks{0, 1, 2, 3}));
+
+    fb.setPropertyValue("Window", 200);
+    EXPECT_EQ(status(fb), "Error");
+    EXPECT_EQ(message(fb), "The buffer (100) must hold at least the window (200)");
+    fb.setPropertyValue("Window", 100);
+    EXPECT_EQ(status(fb), "Ok");
+}
+
+TEST_F(ProcessingFbTest, ReadsIntoTheBlocksCircularBuffers)
+{
+    const auto fb = create<RingFb>();
+    Source a(context, "a", number().build());
+    Source b(context, "b", number(SampleType::Int32).build());
+    fb.getInputPorts()[0].connect(a.value);
+    fb.getInputPorts()[1].connect(b.value);
+    wait();
+    ASSERT_EQ(status(fb), "Ok") << message(fb);
+    Sink sink(context, fb.getSignals()[0]);
+
+    V expected;
+    V sent;
+    Ticks ticks;
+    for (int packet = 0, tick = 0; packet < 40; ++packet)
+    {
+        V va;
+        std::vector<std::int32_t> vb;
+        for (int i = 0; i < 1 + packet % 13; ++i, ++tick)
+        {
+            va.push_back(tick * tick);
+            vb.push_back(-7 * tick);
+            sent.push_back(va.back() + vb.back());
+            ticks.push_back(tick);
+            const SizeT n = sent.size();
+            expected.push_back(sent[n - 1] + (n > 1 ? sent[n - 2] : 0) + (n > 2 ? sent[n - 3] : 0));
+        }
+        a.send<double>(tick - static_cast<Int>(va.size()), va);
+        b.send<std::int32_t>(tick - static_cast<Int>(vb.size()), vb);
+        if (packet % 3 == 0)
+            wait();
+    }
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, expected);
+    EXPECT_EQ(sink.ticks, ticks);
+}
+
+TEST_F(ProcessingFbTest, OwnBuffersNeedNoneForAnInputLeftOut)
+{
+    const auto fb = create<OwnBufferSumFb>();
+    Source amps(context, "a", number().setUnit(Unit("A")).build());
+    Source volts(context, "v", number().build());
+    fb.getInputPorts()[0].connect(amps.value);
+    fb.getInputPorts()[1].connect(volts.value);
+    wait();
+    ASSERT_EQ(status(fb), "Warning");
+    Sink sink(context, fb.getSignals()[0]);
+    amps.send<double>(0, {9, 9, 9, 9, 9});
+    volts.send<double>(0, {1, 2, 3, 4, 5});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{1, 2, 3, 4, 5}));
+}
+
+TEST_F(ProcessingFbTest, OwnBufferMistakesAreReported)
+{
+    const auto fb = create<RingFb>();
+    Source a(context, "a", number().build());
+    Source b(context, "b", number().build());
+    fb.getInputPorts()[0].connect(a.value);
+    fb.getInputPorts()[1].connect(b.value);
+    wait();
+    fb.setPropertyValue("Window", 3);
+    EXPECT_EQ(message(fb), "A block with its own buffers cuts its own windows");
+    fb.setPropertyValue("Window", 1);
+    fb.setPropertyValue("Size", 0);
+    a.send<double>(0, {1});
+    b.send<double>(0, {1});
+    wait();
+    EXPECT_EQ(message(fb), "The block's own buffers have no room");
+    fb.setPropertyValue("Size", 5);
+    EXPECT_EQ(status(fb), "Ok");
+
+    const auto forgetful = create<ForgetfulFb>();
+    forgetful.getInputPorts()[0].connect(a.value);
+    wait();
+    a.send<double>(1, {1});
+    wait();
+    EXPECT_EQ(message(forgetful), "A block that uses its own buffers must override provideBuffers");
+}
+
+TEST_F(ProcessingFbTest, AParserMakesTheMemberFromAnObject)
+{
+    const PropertyObjectPtr object = PropertyObject();
+    std::vector<double> weights;
+    int calls = 0;
+    const SettingsBinder bind(object, [&calls] { ++calls; });
+    bind(weights, ListProperty("Weights", List<IFloat>(1.0, 2.0)), [](const BaseObjectPtr& value)
+    {
+        std::vector<double> parsed;
+        for (const FloatPtr weight : value.asPtr<IList>())
+            parsed.push_back(weight);
+        return parsed;
+    });
+    ASSERT_EQ(weights, (V{1, 2}));
+    object.setPropertyValue("Weights", List<IFloat>(3.0));
+    ASSERT_EQ(weights, V{3});
+    ASSERT_EQ(calls, 1);
+}
+
+TEST_F(ProcessingFbTest, SelectionsAndEnumerationsBindToAnEnum)
+{
+    enum class Mode { Peak, Rms, Mean };
+    const auto typeManager = TypeManager();
+    typeManager.addType(EnumerationType("Mode", List<IString>("Peak", "Rms", "Mean")));
+
+    const PropertyObjectPtr object = PropertyObject();
+    Mode selected{};
+    Mode enumerated{};
+    int calls = 0;
+    const SettingsBinder bind(object, [&calls] { ++calls; });
+    bind(selected, SelectionProperty("Selected", List<IString>("Peak", "Rms", "Mean"), 1));
+    bind(enumerated, EnumerationProperty("Enumerated", Enumeration("Mode", "Rms", typeManager)));
+    ASSERT_EQ(selected, Mode::Rms);
+    ASSERT_EQ(enumerated, Mode::Rms);
+
+    object.setPropertyValue("Selected", 2);
+    object.setPropertyValue("Enumerated", Enumeration("Mode", "Mean", typeManager));
+    ASSERT_EQ(selected, Mode::Mean);
+    ASSERT_EQ(enumerated, Mode::Mean);
+    ASSERT_EQ(calls, 2);
 }
 
 TEST_F(ProcessingFbTest, RemovedWhileDataFlows)

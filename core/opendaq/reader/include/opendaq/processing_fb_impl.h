@@ -25,11 +25,22 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 BEGIN_NAMESPACE_OPENDAQ
+
+// Which inputs the block accepts and the type it reads them in
+struct FbReading
+{
+    // Numbers are converted to this type. Undefined reads every input in its own type, also structs and complex numbers
+    SampleType type = SampleType::Float64;
+    bool arrays = false;  // also accept samples with dimensions
+    std::function<bool(const DataDescriptorPtr&)> accepts;  // a further condition on the value descriptor
+};
 
 // What the block decides from its inputs' descriptors and its settings
 class FbSetup
@@ -51,9 +62,17 @@ public:
     {
         window = size;
         this->hop = hop == 0 ? size : hop;
-        if (window == 0 || this->hop > window)
-            throw std::invalid_argument("The window must hold at least one sample and at least one hop");
+        if (window == 0)
+            throw std::invalid_argument("The window must hold at least one sample");
+        if (this->hop > window)
+            throw std::invalid_argument(fmt::format("The hop ({}) must not be larger than the window ({})", this->hop, window));
     }
+
+    // Input samples the buffer of each input holds, at least a window. More queued data takes several process calls
+    void setBuffer(SizeT samples) { buffer = samples; }
+
+    // The samples go where provideBuffers says. The block cuts its own windows then, so the window stays 1
+    void useOwnBuffers() { ownBuffers = true; }
 
     // Leaves one input out. With fixed inputs, which the block needs, it is an error
     void reject(SizeT slot, const std::string& reason)
@@ -72,10 +91,12 @@ private:
     std::vector<std::string> rejected;
     SizeT window = 1;
     SizeT hop = 1;
+    SizeT buffer = 0;  // 0: chosen by the base
+    bool ownBuffers = false;
 };
 
 // The samples of one process call
-class FbBlock
+class FbSamples
 {
 public:
     SizeT count() const { return rows; }  // output samples to write
@@ -92,8 +113,11 @@ public:
     template <typename T = double>
     const T* window(SizeT row, SizeT slot = 0) const
     {
-        return input<T>(slot) + row * hop;
+        return reinterpret_cast<const T*>(static_cast<const std::uint8_t*>(in[slot]) + row * hop * sampleSizes[slot]);
     }
+
+    // Values in one sample of the input: the product of its dimension sizes, 1 without dimensions
+    SizeT elements(SizeT slot = 0) const { return elementCounts[slot]; }
 
     // `count` samples of the output's own type
     template <typename T = double>
@@ -115,6 +139,8 @@ private:
     Int firstTick = 0;
     Int rowTicks = 0;
     std::vector<const void*> in;
+    std::vector<SizeT> sampleSizes;
+    std::vector<SizeT> elementCounts;
     std::vector<void*> out;
 };
 
@@ -122,8 +148,7 @@ private:
 //
 // Reads the inputs, runs `process` on whole windows and sends the outputs. The type's input policy decides the ports:
 // OneAlwaysEmpty takes one id, the prefix of its ports; any other policy takes the ids of the fixed ports.
-// `readerParams` presets the reader and is owned by the block from then on; without it every input must be a scalar number,
-// read as Float64
+// Without `reading` every input must be a scalar number, read as Float64
 template <typename TSettings = NoFbSettings, typename... Interfaces>
 class ProcessingFb : public FunctionBlockImpl<IFunctionBlock, Interfaces...>
 {
@@ -144,10 +169,10 @@ protected:
                  const FbArgs& args,
                  const std::vector<std::string>& inputIds,
                  const std::vector<std::string>& outputIds,
-                 const MultiReader2ParamsPtr& readerParams = nullptr)
+                 const FbReading& reading = {})
         : Impl(type, args.context, args.parent, args.localId)
         , dynamicInputs(type.getInputPolicy() == FunctionBlockInputPolicy::OneAlwaysEmpty)
-        , params(readerParams.assigned() ? readerParams : defaultParams(dynamicInputs, inputIds.size()))
+        , params(createParams(dynamicInputs, inputIds.size(), reading))
     {
         this->initComponentStatus();
         if (!args.commonSettings)
@@ -168,8 +193,16 @@ protected:
     // until the next call. Runs after either changed, while at least one input is read
     virtual void configure(FbSetup& setup) = 0;
 
-    // Writes `block.count()` samples to every output. Throwing stops the block as in configure
-    virtual void process(const FbBlock& block) = 0;
+    // Writes `samples.count()` samples to every output. Throwing stops the block as in configure
+    virtual void process(const FbSamples& samples) = 0;
+
+    // Called before every read after useOwnBuffers. Sets where the next samples of each input that is not left out go, and
+    // returns how many fit there without a gap, at most `available`. The read can return fewer: the block advances by
+    // `count()` in process
+    virtual SizeT provideBuffers(SizeT /*available*/, std::vector<void*>& /*targets*/)
+    {
+        throw std::logic_error("A block that uses its own buffers must override provideBuffers");
+    }
 
     Settings settings;
 
@@ -193,26 +226,30 @@ private:
     {
         FbSetup::Input input;
         SizeT sampleSize = 0;
-        std::vector<double> storage;  // the carried samples, then the ones just read
+        SizeT elements = 1;
+        std::unique_ptr<double[]> storage;  // the carried samples, then the ones just read; uninitialized
+        SizeT storageSize = 0;
 
-        std::uint8_t* at(SizeT sample) { return reinterpret_cast<std::uint8_t*>(storage.data()) + sample * sampleSize; }
+        std::uint8_t* at(SizeT sample) { return reinterpret_cast<std::uint8_t*>(storage.get()) + sample * sampleSize; }
     };
 
-    static constexpr SizeT maxRead = 65536;
+    static constexpr SizeT defaultReadBytes = 65536 * sizeof(double);
 
-    static MultiReader2ParamsPtr defaultParams(bool dynamicInputs, SizeT inputCount)
+    static MultiReader2ParamsPtr createParams(bool dynamicInputs, SizeT inputCount, const FbReading& reading)
     {
         const auto params = MultiReader2Params();
+        params.setValueReadType(reading.type);
         params.setErrorPolicy(dynamicInputs ? MultiReader2ErrorPolicy::Exclude : MultiReader2ErrorPolicy::Invalidate);
-        params.setAcceptsDescriptor(Function([](const ComponentPtr&, const DataDescriptorPtr& value, const DataDescriptorPtr&) -> bool
-                                             { return scalarNumeric(value); }));
+        params.setAcceptsDescriptor(Function(
+            [reading = std::make_shared<const FbReading>(reading)](const ComponentPtr&, const DataDescriptorPtr& value, const DataDescriptorPtr&)
+                -> bool { return readable(value, *reading) && (!reading->accepts || reading->accepts(value)); }));
         // A single input never waits for another, so a source faster than its clock (a file replay) must not lose data
         if (!dynamicInputs && inputCount == 1)
             params.setAdditionalOptions(Dict<IString, IBaseObject>({{"CriticalLimitSeconds", 0}}));
         return params;
     }
 
-    static bool scalarNumeric(const DataDescriptorPtr& descriptor)
+    static bool readable(const DataDescriptorPtr& descriptor, const FbReading& reading)
     {
         switch (descriptor.getSampleType())
         {
@@ -227,11 +264,27 @@ private:
             case SampleType::Int64:
             case SampleType::UInt64:
                 break;
+            case SampleType::ComplexFloat32:
+            case SampleType::ComplexFloat64:
+            case SampleType::RangeInt64:
+            case SampleType::Struct:
+                if (reading.type != SampleType::Undefined)
+                    return false;
+                break;
             default:
                 return false;
         }
         const auto dimensions = descriptor.getDimensions();
-        return !dimensions.assigned() || dimensions.getCount() == 0;
+        return reading.arrays || !dimensions.assigned() || dimensions.getCount() == 0;
+    }
+
+    static SizeT elementCount(const DataDescriptorPtr& descriptor)
+    {
+        SizeT count = 1;
+        if (descriptor.assigned() && descriptor.getDimensions().assigned())
+            for (const auto& dimension : descriptor.getDimensions())
+                count *= dimension.getSize();
+        return count;
     }
 
     void createOutputs(const std::vector<std::string>& ids)
@@ -254,7 +307,7 @@ private:
         {
             const auto thisFb = thisWeakRef.getRef();
             if (thisFb.assigned())
-                drain();
+                readAvailable();
         };
         SizeT count = 0;
         Int offset = 0;
@@ -269,29 +322,59 @@ private:
 
     // ---- reading
 
-    void drain()
+    void readAvailable()
     {
         auto lock = this->getAcquisitionLock2();
         while (reader.assigned())
         {
-            SizeT count = std::min(reader.getAvailableCount(), std::max(maxRead, params.getMinReadCount()));
-            std::vector<void*> targets;
-            for (auto& slot : slots)
-            {
-                const SizeT doubles = ((carried + count) * slot.sampleSize + sizeof(double) - 1) / sizeof(double);
-                if (slot.storage.size() < doubles)
-                    slot.storage.resize(doubles);
-                targets.push_back(slot.input.descriptor.assigned() ? slot.at(carried) : nullptr);
-            }
-
+            SizeT count = reader.getAvailableCount();
+            const bool wanted = running && count > 0 && findTargets(count);
             Int offset = 0;
-            const MultiReader2StatusPtr status = reader.read(count > 0 ? targets.data() : nullptr, nullptr, &count, 0, offset);
+            const MultiReader2StatusPtr status =
+                wanted ? reader.read(targets.data(), nullptr, &count, 0, offset) : reader.skipSamples(&count, 0, offset);
             if (count > 0)
                 feed(count, offset);  // under the descriptors before this status
             if (status.getHasChanges())
                 handle(status);
             else if (count == 0)
                 return;
+        }
+    }
+
+    // Where the next samples go; lowers `count` to what fits. False if the block stopped. The reader needs a target for an
+    // input the block left out too, which is always the base's buffer
+    bool findTargets(SizeT& count)
+    {
+        targets.assign(slots.size(), nullptr);
+        if (!ownBuffers)
+        {
+            count = std::min(count, capacity - carried);
+            for (SizeT i = 0; i < slots.size(); ++i)
+                if (slots[i].input.descriptor.assigned())
+                    targets[i] = slots[i].at(carried);
+            return true;
+        }
+        try
+        {
+            count = std::min(count, provideBuffers(count, targets));
+            if (count == 0)
+                throw std::runtime_error("The block's own buffers have no room");
+            for (SizeT i = 0; i < slots.size(); ++i)
+            {
+                if (accepted[i] && targets.at(i) == nullptr)
+                    throw std::logic_error(fmt::format("provideBuffers set no target for {}", slots[i].input.port.getLocalId()));
+                if (!accepted[i] && slots[i].input.descriptor.assigned())
+                {
+                    targets.at(i) = slots[i].at(0);
+                    count = std::min(count, capacity);
+                }
+            }
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            fail(e.what());
+            return false;
         }
     }
 
@@ -326,9 +409,9 @@ private:
     {
         if (first == 0 || count == 0)
             return;
-        for (auto& slot : slots)
-            if (slot.input.descriptor.assigned())
-                std::memmove(slot.at(0), slot.at(first), count * slot.sampleSize);
+        for (SizeT i = 0; i < slots.size(); ++i)
+            if (accepted[i])
+                std::memmove(slots[i].at(0), slots[i].at(first), count * slots[i].sampleSize);
     }
 
     // Windows start on multiples of the hop counted from the domain origin. Counted from the first sample instead, two
@@ -342,14 +425,18 @@ private:
 
     bool processAndSend(SizeT rows)
     {
-        FbBlock block;
-        block.rows = rows;
-        block.hop = hop;
-        block.first = restarted;
-        block.firstTick = carriedTick;
-        block.rowTicks = inputDelta * static_cast<Int>(hop);
+        FbSamples samples;
+        samples.rows = rows;
+        samples.hop = hop;
+        samples.first = restarted;
+        samples.firstTick = carriedTick;
+        samples.rowTicks = inputDelta * static_cast<Int>(hop);
         for (SizeT i = 0; i < slots.size(); ++i)
-            block.in.push_back(accepted[i] ? slots[i].at(0) : nullptr);
+        {
+            samples.in.push_back(!accepted[i] ? nullptr : ownBuffers ? targets[i] : slots[i].at(0));
+            samples.sampleSizes.push_back(slots[i].sampleSize);
+            samples.elementCounts.push_back(slots[i].elements);
+        }
 
         DataPacketPtr domainPacket;
         std::vector<DataPacketPtr> packets;
@@ -358,12 +445,12 @@ private:
         for (const auto& output : outputs)
         {
             packets.push_back(DataPacketWithDomain(domainPacket, output.getDescriptor(), rows));
-            block.out.push_back(packets.back().getRawData());
+            samples.out.push_back(packets.back().getRawData());
         }
 
         try
         {
-            process(block);
+            process(samples);
         }
         catch (const std::exception& e)
         {
@@ -400,6 +487,7 @@ private:
             restart = restart || in.getDescriptorChanged() || descriptor.assigned() != slots[i].input.descriptor.assigned();
             slots[i].input = {in.getInput().asPtr<IInputPortConfig>(true), descriptor};
             slots[i].sampleSize = in.getSampleSize();
+            slots[i].elements = elementCount(descriptor);
         }
         inputDomain = status.getDomainDescriptor();
         lastStatus = status;
@@ -448,14 +536,22 @@ private:
 
     void apply(const FbSetup& setup)
     {
-        if (setup.window != window || setup.hop != hop)
+        if (setup.ownBuffers && setup.window != 1)
+            throw std::invalid_argument("A block with its own buffers cuts its own windows");
+        if (setup.buffer != 0 && setup.buffer < setup.window)
+            throw std::invalid_argument(
+                fmt::format("The buffer ({}) must hold at least the window ({})", setup.buffer, setup.window));
+
+        std::vector<bool> nowAccepted;
+        for (const auto& input : setup.inputList)
+            nowAccepted.push_back(input.descriptor.assigned());
+        if (setup.window != window || setup.hop != hop || setup.ownBuffers != ownBuffers || nowAccepted != accepted)
             restartWindows();
         window = setup.window;
         hop = setup.hop;
-
-        accepted.clear();
-        for (const auto& input : setup.inputList)
-            accepted.push_back(input.descriptor.assigned());
+        ownBuffers = setup.ownBuffers;
+        accepted = std::move(nowAccepted);
+        allocateBuffers(setup.buffer);
 
         const auto rule = inputDomain.getRule().getParameters();
         inputDelta = rule.get("delta");
@@ -473,6 +569,28 @@ private:
             if (!setup.outputs[i].assigned())
                 throw std::logic_error(fmt::format("configure set no descriptor for output {}", outputs[i].getLocalId()));
             setDescriptor(outputs[i], setup.outputs[i]);
+        }
+    }
+
+    void allocateBuffers(SizeT requested)
+    {
+        SizeT largest = 1;
+        for (const auto& slot : slots)
+            if (slot.input.descriptor.assigned())
+                largest = std::max(largest, slot.sampleSize);
+        capacity = requested != 0 ? requested : window + std::max<SizeT>(1, defaultReadBytes / largest);
+        for (SizeT i = 0; i < slots.size(); ++i)
+        {
+            auto& slot = slots[i];
+            const bool used = slot.input.descriptor.assigned() && !(ownBuffers && accepted[i]);
+            const SizeT size = used ? (capacity * slot.sampleSize + sizeof(double) - 1) / sizeof(double) : 0;
+            if (size == slot.storageSize)
+                continue;
+            std::unique_ptr<double[]> storage(size != 0 ? new double[size] : nullptr);
+            if (carried > 0 && size != 0)
+                std::memcpy(storage.get(), slot.at(0), carried * slot.sampleSize);
+            slot.storage = std::move(storage);
+            slot.storageSize = size;
         }
     }
 
@@ -573,6 +691,9 @@ private:
     bool aligned = false;  // the next sample continues the window grid
     SizeT window = 1;
     SizeT hop = 1;
+    SizeT capacity = 1;  // samples each slot's buffer holds
+    bool ownBuffers = false;
+    std::vector<void*> targets;
     SizeT carried = 0;  // samples kept at the front of every slot for the next window
     Int carriedTick = 0;
 
