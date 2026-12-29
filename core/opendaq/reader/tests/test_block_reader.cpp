@@ -10,6 +10,7 @@
 #include <opendaq/reader_factory.h>
 #include <opendaq/stream_reader_ptr.h>
 #include <testutils/testutils.h>
+#include <atomic>
 #include <future>
 #include "reader_common.h"
 
@@ -2919,4 +2920,162 @@ TYPED_TEST(BlockReaderTest, TestReaderWithConnectedPortConnectionNotEmpty)
         ASSERT_EQ(samples[2], 333.3);
         ASSERT_EQ(samples[3], 444.4);
     }
+}
+
+using BlockReaderSingleTypeTest = ReaderTest<>;
+
+// Reads one block, passing over events; returns 0 when there is no whole block
+static SizeT readBlock(const BlockReaderPtr& reader, double* values)
+{
+    SizeT count = 0;
+    while (count == 0 && !reader.getEmpty())
+    {
+        count = std::min<SizeT>(reader.getAvailableCount(), 1);
+        reader.read(values, &count);
+    }
+    return count;
+}
+
+// Sends consecutive values from another thread, in packets that don't line up with the blocks, while `read` is called over and over.
+// `read` returns the blocks it read into its buffer; every value has to arrive once and in order
+template <typename Read>
+static void readWhileSending(const SignalConfigPtr& signal, const Read& read)
+{
+    static constexpr SizeT SamplesPerPacket = 3;
+    static constexpr SizeT Packets = 5000;
+    static constexpr SizeT Samples = SamplesPerPacket * Packets;
+
+    std::atomic<bool> sent{false};
+    std::thread sender([&]
+    {
+        for (SizeT i = 0; i < Packets; ++i)
+        {
+            const auto packet = DataPacket(signal.getDescriptor(), SamplesPerPacket);
+            auto* data = static_cast<double*>(packet.getRawData());
+            for (SizeT j = 0; j < SamplesPerPacket; ++j)
+                data[j] = static_cast<double>(i * SamplesPerPacket + j);
+            signal.sendPacket(packet);
+        }
+        sent = true;
+    });
+
+    SizeT received = 0;
+    SizeT misplaced = 0;
+    double values[BLOCK_SIZE];
+    for (bool lastPass = false; !lastPass;)
+    {
+        lastPass = sent;
+        while (read(values) == 1)
+            for (const double value : values)
+                misplaced += value != static_cast<double>(received++);
+    }
+    sender.join();
+
+    ASSERT_EQ(misplaced, 0u);
+    ASSERT_EQ(received, Samples);
+}
+
+TEST_F(BlockReaderSingleTypeTest, ReadWhileSending)
+{
+    signal.setDescriptor(setupDescriptor(SampleType::Float64));
+    const auto reader = BlockReader<double, Int>(signal, BLOCK_SIZE);
+
+    readWhileSending(signal, [&](double* values) { return readBlock(reader, values); });
+}
+
+TEST_F(BlockReaderSingleTypeTest, ReuseReaderAndReleaseOld)
+{
+    signal.setDescriptor(setupDescriptor(SampleType::Float64));
+    auto reader = BlockReader<double, Int>(signal, BLOCK_SIZE);
+    SizeT count = 0;
+    ASSERT_EQ(reader.read(nullptr, &count).getReadStatus(), ReadStatus::Event);
+    reader = BlockReaderFromExisting(reader, BLOCK_SIZE, SampleType::Float64, SampleType::Int64);
+
+    sendPacket(DataPacket(signal.getDescriptor(), BLOCK_SIZE));
+    ASSERT_EQ(reader.getAvailableCount(), 1u);
+}
+
+class BlockReaderPartialReadTest : public ReaderTest<>, public testing::WithParamInterface<SizeT>
+{
+};
+
+TEST_P(BlockReaderPartialReadTest, StaysInsideBuffer)
+{
+    static constexpr SizeT BlockSize = 10;
+    static constexpr double Untouched = -1;
+
+    signal.setDescriptor(setupDescriptor(SampleType::Float64));
+    const auto reader = BlockReaderBuilder()
+                            .setSignal(signal)
+                            .setValueReadType(SampleType::Float64)
+                            .setDomainReadType(SampleType::Int64)
+                            .setBlockSize(BlockSize)
+                            .setOverlap(GetParam())
+                            .setSkipEvents(true)
+                            .build();
+    const auto send = [this](SizeT samples)
+    {
+        const auto packet = DataPacket(signal.getDescriptor(), samples);
+        std::fill_n(static_cast<double*>(packet.getRawData()), samples, 1.0);
+        sendPacket(packet);
+    };
+
+    // Leaves the reader in the middle of a block
+    std::vector<double> buffer(10 * BlockSize, Untouched);
+    SizeT count = 1;
+    send(4);
+    reader.read(buffer.data(), &count, 1);
+    ASSERT_EQ(count, 0u);
+
+    std::fill(buffer.begin(), buffer.end(), Untouched);
+    count = 1;
+    send(5 * BlockSize);
+    reader.read(buffer.data(), &count);
+
+    ASSERT_EQ(count, 1u);
+    ASSERT_EQ(std::count(buffer.begin(), buffer.begin() + BlockSize, Untouched), 0);
+    ASSERT_EQ(std::count(buffer.begin() + BlockSize, buffer.end(), Untouched), static_cast<ptrdiff_t>(9 * BlockSize));
+}
+
+INSTANTIATE_TEST_SUITE_P(Overlaps, BlockReaderPartialReadTest, testing::Values(0, 50));
+
+TEST_F(BlockReaderSingleTypeTest, InvalidReaderIsEmpty)
+{
+    signal.setDescriptor(setupDescriptor(SampleType::ComplexFloat32));
+
+    const auto reader = BlockReader<double, Int>(signal, BLOCK_SIZE);
+    sendPacket(DataPacket(signal.getDescriptor(), BLOCK_SIZE));
+    ASSERT_FALSE(reader.getEmpty());
+
+    SizeT count = 0;
+    ASSERT_FALSE(reader.read(nullptr, &count).getValid());
+    ASSERT_TRUE(reader.getEmpty());
+}
+
+TEST_F(BlockReaderSingleTypeTest, ReuseReaderWhileSending)
+{
+    signal.setDescriptor(setupDescriptor(SampleType::Float64));
+    auto reader = BlockReader<double, Int>(signal, BLOCK_SIZE);
+
+    SizeT reads = 0;
+    readWhileSending(signal, [&](double* values)
+    {
+        if (++reads % 5 == 0)
+            reader = BlockReaderFromExisting(reader, BLOCK_SIZE, SampleType::Float64, SampleType::Int64);
+
+        return readBlock(reader, values);
+    });
+}
+
+TEST_F(BlockReaderSingleTypeTest, NotificationAfterDisconnect)
+{
+    signal.setDescriptor(setupDescriptor(SampleType::Float64));
+    const auto port = InputPort(context, nullptr, "readsig");
+    const auto reader = BlockReaderFromPort(port, BLOCK_SIZE, SampleType::Float64, SampleType::Int64);
+    port.connect(signal);
+    scheduler.waitAll();
+    port.disconnect();
+
+    // The scheduler can deliver a notification that was queued before the disconnect
+    ASSERT_NO_THROW(reader.asPtr<IInputPortNotifications>().packetReceived(port));
 }

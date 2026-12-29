@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <list>
+#include <memory>
 
 BEGIN_NAMESPACE_OPENDAQ
 
@@ -40,6 +41,7 @@ struct BlockReadInfo
     SizeT writtenSampleCount{};
 
     SizeT remainingSamplesToRead{};
+    SizeT remainingBufferSamples{};  // a read that starts in the middle of a block doesn't end on a block border
 
     void* values{};
     void* domainValues{};
@@ -55,6 +57,7 @@ struct BlockReadInfo
         , prevSampleIndex(other.prevSampleIndex)
         , writtenSampleCount(other.writtenSampleCount)
         , remainingSamplesToRead(other.remainingSamplesToRead)
+        , remainingBufferSamples(other.remainingBufferSamples)
         , values(other.values)
         , domainValues(other.domainValues)
         , timeout(other.timeout)
@@ -74,6 +77,7 @@ struct BlockReadInfo
         prevSampleIndex = other.prevSampleIndex;
         writtenSampleCount = other.writtenSampleCount;
         remainingSamplesToRead = other.remainingSamplesToRead;
+        remainingBufferSamples = other.remainingBufferSamples;
         values = other.values;
         domainValues = other.domainValues;
         timeout = other.timeout;
@@ -130,9 +134,10 @@ struct BlockReadInfo
             dataPacketsQueue.pop_front();
     }
 
-    void prepare(void* outValues, SizeT sampleCount, SizeT blockSize, std::chrono::milliseconds timeoutTime)
+    void prepare(void* outValues, SizeT sampleCount, SizeT bufferSamples, std::chrono::milliseconds timeoutTime)
     {
         remainingSamplesToRead = sampleCount;
+        remainingBufferSamples = bufferSamples;
         values = outValues;
 
         domainValues = nullptr;
@@ -141,9 +146,10 @@ struct BlockReadInfo
         startTime = std::chrono::steady_clock::now();
     }
 
-    void prepareWithDomain(void* outValues, void* domain, SizeT sampleCount, SizeT blockSize, std::chrono::milliseconds timeoutTime)
+    void prepareWithDomain(void* outValues, void* domain, SizeT sampleCount, SizeT bufferSamples, std::chrono::milliseconds timeoutTime)
     {
         remainingSamplesToRead = sampleCount;
+        remainingBufferSamples = bufferSamples;
         values = outValues;
 
         domainValues = domain;
@@ -171,6 +177,9 @@ struct BlockReadInfo
     }
 };
 
+// The mutex guards the connection, the read state and the callback. A connection allows one consumer at a time and even its
+// queries move packets, so every call on it needs the lock. A reader made from an existing one shares the old reader's
+// instance, as both use the same connection until the old one is released
 struct BlockNotifyInfo
 {
     std::mutex mutex;
@@ -218,6 +227,7 @@ public:
     ErrCode INTERFACE_FUNC packetReceived(IInputPort* port) override;
     
     ErrCode INTERFACE_FUNC getEmpty(Bool* empty) override;
+    ErrCode INTERFACE_FUNC setOnDataAvailable(IProcedure* callback) override;
 
     ErrCode INTERFACE_FUNC read(void* blocks, SizeT* count, SizeT timeoutMs = 0, IBlockReaderStatus** status = nullptr) override;
     ErrCode INTERFACE_FUNC
@@ -242,6 +252,6 @@ private:
     SizeT overlappedBlockSize;
     SizeT overlappedBlockSizeRemainder;
     BlockReadInfo info{};
-    BlockNotifyInfo notify{};
+    std::shared_ptr<BlockNotifyInfo> notify = std::make_shared<BlockNotifyInfo>();
 };
 END_NAMESPACE_OPENDAQ
