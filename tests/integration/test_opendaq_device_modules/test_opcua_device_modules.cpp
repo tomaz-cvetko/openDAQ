@@ -37,7 +37,8 @@ static InstancePtr CreateServerInstance(const AuthenticationProviderPtr& authent
 
     auto context = instance.getContext();
                     
-    const auto statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    const auto statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     const auto refDeviceConfig = instance
         .getAvailableDeviceTypes()
@@ -47,6 +48,7 @@ static InstancePtr CreateServerInstance(const AuthenticationProviderPtr& authent
     const auto refDevice = instance.addDevice("daqref://device1", refDeviceConfig);
 
     statistics.getInputPorts()[0].connect(refDevice.getSignals(search::Recursive(search::Visible()))[0]);
+    context.getScheduler().waitAll();  // the outputs get their descriptors, which they then keep
     statistics.getInputPorts()[0].connect(Signal(context, nullptr, "foo"));
 
     addOpcuaServerModule(instance);
@@ -881,13 +883,13 @@ TEST_F(OpcuaDeviceModulesTest, SignalConfig_Server)
 
     auto server = CreateServerInstance();
 
-    auto serverSignal = server.getSignals(search::Recursive(search::Visible()))[0].asPtr<ISignalConfig>();
+    auto serverSignal = server.getChannelsRecursive()[0].getSignals()[0].asPtr<ISignalConfig>();
     auto serverSignalDataDescriptor = DataDescriptorBuilderCopy(serverSignal.getDescriptor()).setName(newSignalName).build();
     serverSignal.setDescriptor(serverSignalDataDescriptor);
 
     auto client = CreateClientInstance();
 
-    auto clientSignals = client.getDevices()[0].getSignals(search::Recursive(search::Visible()));
+    auto clientSignals = client.getDevices()[0].getChannelsRecursive()[0].getSignals();
     auto clientSignal = clientSignals[0].asPtr<ISignalConfig>();
 
     auto clientSignalDataDescriptor = DataDescriptorBuilderCopy(clientSignal.getDescriptor()).build();
@@ -979,8 +981,8 @@ TEST_F(OpcuaDeviceModulesTest, DISABLED_FunctionBlock)
     auto server = CreateServerInstance();
     auto client = CreateClientInstance();
 
-    auto fb = client.getDevices()[0].getFunctionBlocks()[0];
-    auto serverFb = server.getFunctionBlocks()[0];
+    auto fb = client.getDevices()[0].getFunctionBlocks()[0].getFunctionBlocks()[0];
+    auto serverFb = server.getFunctionBlocks()[0].getFunctionBlocks()[0];
 
     auto fbType = fb.getFunctionBlockType();
     auto serverFbType = serverFb.getFunctionBlockType();
@@ -1028,17 +1030,18 @@ TEST_F(OpcuaDeviceModulesTest, FunctionBlockProperties)
     fb.setPropertyValue("BlockSize", 20);
     ASSERT_EQ(fb.getPropertyValue("BlockSize"), serverFb.getPropertyValue("BlockSize"));
 
-    ASSERT_EQ(fb.getPropertyValue("DomainSignalType"), serverFb.getPropertyValue("DomainSignalType"));
-    fb.setPropertyValue("DomainSignalType", 2);
-    ASSERT_EQ(fb.getPropertyValue("DomainSignalType"), serverFb.getPropertyValue("DomainSignalType"));
+    ASSERT_EQ(fb.getPropertyValue("Overlap"), serverFb.getPropertyValue("Overlap"));
+    fb.setPropertyValue("Overlap", 50);
+    ASSERT_EQ(fb.getPropertyValue("Overlap"), serverFb.getPropertyValue("Overlap"));
 
+    const auto channel = client.getDevices()[0].getDevices()[0].getChannels()[0];
     // reset messages
     // ReSharper disable once CppExpressionWithoutSideEffects
     privateSink.waitForMessage(0);
-    ASSERT_NO_THROW(fb.setPropertyValue("DomainSignalType" , 1000));
+    ASSERT_NO_THROW(channel.setPropertyValue("Waveform", 1000));
     logger.flush();
     ASSERT_TRUE(privateSink.waitForMessage(2000));
-    ASSERT_EQ(privateSink.getLastMessage(), "Failed to set value for property \"DomainSignalType\" on OpcUA client property object: Writing property value");
+    ASSERT_EQ(privateSink.getLastMessage(), "Failed to set value for property \"Waveform\" on OpcUA client property object: Writing property value");
 }
 
 TEST_F(OpcuaDeviceModulesTest, DISABLED_InputPort)
@@ -1046,8 +1049,8 @@ TEST_F(OpcuaDeviceModulesTest, DISABLED_InputPort)
     auto server = CreateServerInstance();
     auto client = CreateClientInstance();
 
-    auto port = client.getDevices()[0].getFunctionBlocks()[0].getInputPorts()[0];
-    auto serverPort = server.getFunctionBlocks()[0].getInputPorts()[0];
+    auto port = client.getDevices()[0].getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
+    auto serverPort = server.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     ASSERT_EQ(port.getLocalId(), serverPort.getLocalId());
     ASSERT_EQ(port.getRequiresSignal(), serverPort.getRequiresSignal());
@@ -1101,7 +1104,7 @@ TEST_F(OpcuaDeviceModulesTest, DISABLED_ReferenceMethods)
     auto connectedSignal = signals[0];
     auto domainSignal = signals[1];
 
-    auto inputPort = client.getDevices()[0].getFunctionBlocks()[0].getInputPorts()[0];
+    auto inputPort = client.getDevices()[0].getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     ASSERT_EQ(inputPort.getSignal(), connectedSignal);
     ASSERT_EQ(inputPort.getConnection(), connectedSignal.getConnections()[0]);
@@ -1140,7 +1143,8 @@ TEST_F(OpcuaDeviceModulesTest, FunctionBlocksOnClient)
         server.setRootDevice("daqref.root://device1");
 
         addRefFBModule(server);
-        const auto statistics = server.addFunctionBlock("RefFBModuleStatistics");
+        const auto statisticsGroup = server.addFunctionBlock("RefFBModuleStatisticsGroup");
+        const auto statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
         server.addServer("OpenDAQOPCUA", nullptr);
     }
 
@@ -1865,7 +1869,7 @@ TEST_F(OpcuaDeviceModulesTest, SaveLoadFunctionBlockConfig)
         PropertyObjectPtr fbConfig = PropertyObject();
         fbConfig.addProperty(BoolProperty("UseMultiThreadedScheduler", false));
 
-        auto fb = clientRoot.addFunctionBlock("RefFBModuleStatistics", fbConfig);
+        auto fb = clientRoot.addFunctionBlock("RefFBModuleTrigger", fbConfig);
 
         fbConfig = fb.asPtr<IComponentPrivate>(true).getComponentConfig();
         ASSERT_TRUE(fbConfig.assigned());

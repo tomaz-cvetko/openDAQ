@@ -999,7 +999,7 @@ public class OpenDaq_Tests : OpenDAQTestsBase
 
         sw.Stop(); Console.WriteLine("----- elapsed in {0} ms", sw.Elapsed.TotalMilliseconds); sw.Restart();
 
-        GetFunctionBlocks(daqInstance, out FunctionBlock? renderer, out FunctionBlock? statistics);
+        GetFunctionBlocks(daqInstance, out FunctionBlock? renderer, out FunctionBlock? statisticsGroup, out FunctionBlock? statistics);
 
         sw.Stop(); Console.WriteLine("----- elapsed in {0} ms", sw.Elapsed.TotalMilliseconds); sw.Restart();
 
@@ -1010,7 +1010,7 @@ public class OpenDaq_Tests : OpenDAQTestsBase
         });
 
         ShowAllProperties(renderer!, "renderer");
-        ShowAllProperties(statistics!, "statistics");
+        ShowAllProperties(statisticsGroup!, "statisticsGroup");
 
         sw.Stop(); Console.WriteLine("----- elapsed in {0} ms", sw.Elapsed.TotalMilliseconds); sw.Restart();
 
@@ -1021,12 +1021,12 @@ public class OpenDaq_Tests : OpenDAQTestsBase
         Console.WriteLine($"  SetPropertyValue({durationPropertyName}, {durationValue.Value})");
         renderer!.SetPropertyValue(durationPropertyName, durationValue);
 
-        Console.WriteLine("statistics!.SetPropertyValue");
+        Console.WriteLine("statisticsGroup!.SetPropertyValue");
 
         using StringObject blockSizePropertyName = "BlockSize";
         using IntegerObject blockSizeValue = 20;
         Console.WriteLine($"  SetPropertyValue({blockSizePropertyName}, {blockSizeValue.Value})");
-        statistics!.SetPropertyValue(blockSizePropertyName, blockSizeValue);
+        statisticsGroup!.SetPropertyValue(blockSizePropertyName, blockSizeValue);
 
         sw.Stop(); Console.WriteLine("----- elapsed in {0} ms", sw.Elapsed.TotalMilliseconds); sw.Restart();
 
@@ -1097,14 +1097,16 @@ public class OpenDaq_Tests : OpenDAQTestsBase
         //ToDo: do added devices and function blocks have to be removed? it seems not to be so, since my tests exit without still tracked objects
         renderer?.Dispose();
         statistics?.Dispose();
+        statisticsGroup?.Dispose();
 
 
         //=== local functions =====================================================================
 
 
-        static void GetFunctionBlocks(Instance daqInstance, out FunctionBlock? renderer, out FunctionBlock? statistics)
+        static void GetFunctionBlocks(Instance daqInstance, out FunctionBlock? renderer, out FunctionBlock? statisticsGroup, out FunctionBlock? statistics)
         {
             renderer = null;
+            statisticsGroup = null;
             statistics = null;
 
             Console.WriteLine("daqInstance.GetAvailableFunctionBlocks()");
@@ -1132,8 +1134,9 @@ public class OpenDaq_Tests : OpenDAQTestsBase
                         case "RefFBModuleRenderer":
                             renderer = daqInstance.AddFunctionBlock(functionBlockId, propertyObject);
                             break;
-                        case "RefFBModuleStatistics":
-                            statistics = daqInstance.AddFunctionBlock(functionBlockId, propertyObject);
+                        case "RefFBModuleStatisticsGroup":
+                            statisticsGroup = daqInstance.AddFunctionBlock(functionBlockId, propertyObject);
+                            statistics = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
                             break;
                     }
                 }

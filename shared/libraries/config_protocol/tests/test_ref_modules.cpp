@@ -73,7 +73,8 @@ TEST_F(ConfigProtocolRefModulesTest, Test)
 
     const auto clientSignal = ch.getSignals()[0];
 
-    const auto clientFunctionBlock = clientDevice.addFunctionBlock("RefFBModuleStatistics");
+    const auto statisticsGroup = clientDevice.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto clientFunctionBlock = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
     const auto clientInputPort = clientFunctionBlock.getInputPorts()[0];
 
     clientInputPort.connect(clientSignal);

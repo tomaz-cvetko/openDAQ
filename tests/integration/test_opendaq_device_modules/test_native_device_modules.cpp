@@ -82,7 +82,8 @@ static InstancePtr CreateCustomServerInstance(AuthenticationProviderPtr authenti
         addLtServerModule(instance);
     }
 
-    const auto statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    const auto statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
     const auto refDevice = instance.addDevice("daqref://device0");
     refDevice.addProperty(IntProperty("CustomProp", 0));
     statistics.getInputPorts()[0].connect(refDevice.getSignals(search::Recursive(search::Visible()))[0]);
@@ -115,13 +116,14 @@ static InstancePtr CreateCustomServerInstanceWithPermissions(AuthenticationProvi
         addLtServerModule(instance);
     }
 
-    const auto statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    const auto statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
     const auto refDevice = instance.addDevice("daqref://device0");
 
     if (!protectOnlyNestedDevice)
     {
         instance.getPermissionManager().setPermissions(permissions);
-        statistics.getPermissionManager().setPermissions(permissions);
+        statisticsGroup.getPermissionManager().setPermissions(permissions);
         refDevice.getPermissionManager().setPermissions(permissions);
     }
 
@@ -1911,11 +1913,12 @@ TEST_F(NativeDeviceModulesTest, FunctionBlockProperties)
     fb.setPropertyValue("BlockSize", 20);
     ASSERT_EQ(fb.getPropertyValue("BlockSize"), serverFb.getPropertyValue("BlockSize"));
 
-    ASSERT_EQ(fb.getPropertyValue("DomainSignalType"), serverFb.getPropertyValue("DomainSignalType"));
-    fb.setPropertyValue("DomainSignalType", 2);
-    ASSERT_EQ(fb.getPropertyValue("DomainSignalType"), serverFb.getPropertyValue("DomainSignalType"));
+    ASSERT_EQ(fb.getPropertyValue("Overlap"), serverFb.getPropertyValue("Overlap"));
+    fb.setPropertyValue("Overlap", 50);
+    ASSERT_EQ(fb.getPropertyValue("Overlap"), serverFb.getPropertyValue("Overlap"));
 
-    ASSERT_ANY_THROW(fb.setPropertyValue("DomainSignalType", 1000));
+    const auto channel = client.getDevices()[0].getDevices()[0].getChannels()[0];
+    ASSERT_ANY_THROW(channel.setPropertyValue("Waveform", 1000));
 }
 
 TEST_F(NativeDeviceModulesTest, ProcedureProp)
@@ -2222,7 +2225,7 @@ TEST_P(AddComponentsTest, AddFunctionBlock)
             if (component.asPtrOrNull<IFunctionBlock>().assigned())
             {
                 auto addedFb = component.asPtr<IFunctionBlock>();
-                if (addedFb.getFunctionBlockType().getId() == "RefFBModuleStatistics")
+                if (addedFb.getFunctionBlockType().getId() == "RefFBModuleStatisticsInstance")
                 {
                     addFbPromise.set_value();
                 }
@@ -2230,11 +2233,13 @@ TEST_P(AddComponentsTest, AddFunctionBlock)
         }
     };
 
-    const auto serverAddedFb = server.addFunctionBlock("RefFBModuleStatistics");
+    const auto statisticsGroup = server.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto serverAddedFb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
     ASSERT_TRUE(addFbFuture.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
 
-    auto clientAddedFb = client.getDevices()[0].getFunctionBlocks()[1];
+    auto clientAddedFb = client.getDevices()[0].getFunctionBlocks()[1].getFunctionBlocks()[0];
     auto clientAddedFbSignals = clientAddedFb.getSignals(search::Recursive(search::Any()));
+    ASSERT_EQ(clientAddedFbSignals.getCount(), 3u);
     for (const auto& signal : clientAddedFbSignals)
     {
         auto mirroredSignalPtr = signal.asPtr<IMirroredSignalConfig>();
@@ -2779,7 +2784,7 @@ TEST_F(NativeDeviceModulesTest, NoReplyRequestAfterRemove)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
     ASSERT_EQ(server.getServers()[0].getSignals().getCount(), 1u);
@@ -3082,7 +3087,7 @@ TEST_F(NativeDeviceModulesTest, ReconnectionRestoreClientConfig)
         ASSERT_EQ(devices.getCount(), 1u);
         auto fbs = testDevice.getFunctionBlocks();
         ASSERT_EQ(fbs.getCount(), 1u);
-        ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleStatistics");
+        ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
         auto channels = testDevice.getChannels(search::Recursive(search::Any()));
         ASSERT_EQ(channels.getCount(), 2u);
         auto servers = testDevice.getServers();
@@ -3889,8 +3894,8 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfiguration)
         auto client = CreateClientInstance();
         addRefFBModule(client);
 
-        auto clientFb = client.addFunctionBlock("RefFBModuleStatistics");
-        clientFb.addFunctionBlock("RefFBModuleTrigger");
+        auto clientFb = client.addFunctionBlock("RefFBModuleStatisticsGroup");
+        clientFb.addFunctionBlock("RefFBModuleStatisticsInstance");
 
         config = client.saveConfiguration();
     }
@@ -3905,10 +3910,10 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfiguration)
 
     auto restoredFb = restoredClient.getFunctionBlocks();
     ASSERT_EQ(restoredFb.getCount(), 1u);
-    ASSERT_EQ(restoredFb[0].getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(restoredFb[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
     auto nestedFb = restoredFb[0].getFunctionBlocks();
     ASSERT_EQ(nestedFb.getCount(), 1u);
-    ASSERT_EQ(nestedFb[0].getFunctionBlockType().getId(), "RefFBModuleTrigger");
+    ASSERT_EQ(nestedFb[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsInstance");
 
     auto signals = restoredClient.getDevices()[0].getSignals(search::Recursive(search::Any()));
     for (const auto& signal : signals)
@@ -3933,23 +3938,23 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfiguration2)
         auto client = CreateClientInstance();
         addRefFBModule(client);
 
-        auto clientFb = client.addFunctionBlock("RefFBModuleStatistics");
-        clientFb.addFunctionBlock("RefFBModuleTrigger");
+        auto clientFb = client.addFunctionBlock("RefFBModuleStatisticsGroup");
+        clientFb.addFunctionBlock("RefFBModuleStatisticsInstance");
 
         config = client.saveConfiguration();
     }
 
     auto restoredClient = test_helpers::createInstance("[[none]]");
     addRefFBModule(restoredClient);
-    restoredClient.addFunctionBlock("RefFBModuleStatistics");
+    restoredClient.addFunctionBlock("RefFBModuleStatisticsGroup");
 
     restoredClient.loadConfiguration(config);
     auto restoredFb = restoredClient.getFunctionBlocks();
     ASSERT_EQ(restoredFb.getCount(), 1u);
-    ASSERT_EQ(restoredFb[0].getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(restoredFb[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
     auto nestedFb = restoredFb[0].getFunctionBlocks();
     ASSERT_EQ(nestedFb.getCount(), 1u);
-    ASSERT_EQ(nestedFb[0].getFunctionBlockType().getId(), "RefFBModuleTrigger");
+    ASSERT_EQ(nestedFb[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsInstance");
 }
 
 TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfiguration3)
@@ -3961,8 +3966,8 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfiguration3)
         auto client = CreateClientInstance();
         addRefFBModule(client);
 
-        auto clientFb = client.addFunctionBlock("RefFBModuleStatistics");
-        clientFb.addFunctionBlock("RefFBModuleTrigger");
+        auto clientFb = client.addFunctionBlock("RefFBModuleStatisticsGroup");
+        clientFb.addFunctionBlock("RefFBModuleStatisticsInstance");
 
         config = client.saveConfiguration();
     }
@@ -3970,16 +3975,16 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfiguration3)
     auto restoredClient = test_helpers::createInstance("[[none]]");
     addRefFBModule(restoredClient);
 
-    auto fb = restoredClient.addFunctionBlock("RefFBModuleStatistics");
-    fb.addFunctionBlock("RefFBModuleTrigger");
+    auto fb = restoredClient.addFunctionBlock("RefFBModuleStatisticsGroup");
+    fb.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     restoredClient.loadConfiguration(config);
     auto restoredFb = restoredClient.getFunctionBlocks();
     ASSERT_EQ(restoredFb.getCount(), 1u);
-    ASSERT_EQ(restoredFb[0].getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(restoredFb[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
     auto nestedFb = restoredFb[0].getFunctionBlocks();
     ASSERT_EQ(nestedFb.getCount(), 1u);
-    ASSERT_EQ(nestedFb[0].getFunctionBlockType().getId(), "RefFBModuleTrigger");
+    ASSERT_EQ(nestedFb[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsInstance");
 }
 
 TEST_F(NativeDeviceModulesTest, ClientSaveLoadConfigurationWithAnotherDevice)
@@ -4071,7 +4076,8 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadRestoreServerConfiguration)
         auto client = CreateClientInstance();
         auto clientRoot = client.getDevices()[0];
 
-        auto fb = clientRoot.addFunctionBlock("RefFBModuleStatistics");
+        auto statisticsGroup = clientRoot.addFunctionBlock("RefFBModuleStatisticsGroup");
+        auto fb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
         fb.getInputPorts()[0].connect(clientRoot.getSignals(search::Recursive(search::Visible()))[0]);
         config = client.saveConfiguration();
     }
@@ -4089,9 +4095,9 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadRestoreServerConfiguration)
     ASSERT_EQ(clientRoot.getFunctionBlocks().getCount(), 1u);
 
     auto fb = clientRoot.getFunctionBlocks()[0];
-    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
 
-    auto signal = fb.getInputPorts()[0].getSignal();
+    auto signal = fb.getFunctionBlocks()[0].getInputPorts()[0].getSignal();
     ASSERT_TRUE(signal.assigned());
     ASSERT_EQ(signal.getGlobalId(), clientRoot.getSignals(search::Recursive(search::Visible()))[0].getGlobalId());
 }
@@ -4105,7 +4111,8 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadRestoreClientConnectedToServer)
         addRefFBModule(client);
 
         auto clientRoot = client.getDevices()[0];
-        auto fb = client.addFunctionBlock("RefFBModuleStatistics");
+        auto statisticsGroup = client.addFunctionBlock("RefFBModuleStatisticsGroup");
+        auto fb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
         fb.getInputPorts()[0].connect(clientRoot.getSignals(search::Recursive(search::Visible()))[0]);
         config = client.saveConfiguration();
     }
@@ -4125,9 +4132,9 @@ TEST_F(NativeDeviceModulesTest, ClientSaveLoadRestoreClientConnectedToServer)
     ASSERT_EQ(restoredClient.getFunctionBlocks().getCount(), 1u);
 
     auto fb = restoredClient.getFunctionBlocks()[0];
-    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
 
-    auto signal = fb.getInputPorts()[0].getSignal();
+    auto signal = fb.getFunctionBlocks()[0].getInputPorts()[0].getSignal();
     ASSERT_TRUE(signal.assigned());
     ASSERT_EQ(signal.getGlobalId(), clientRoot.getSignals(search::Recursive(search::Visible()))[0].getGlobalId());
 }
@@ -4143,7 +4150,8 @@ TEST_F(NativeDeviceModulesTest, DISABLED_ClientSaveLoadRestoreServerConnectedToC
 
         auto clientRefDevice = client.addDevice("daqref://device1");
         auto clientRoot = client.getDevices()[0];
-        auto fb = clientRoot.addFunctionBlock("RefFBModuleStatistics");
+        auto statisticsGroup = clientRoot.addFunctionBlock("RefFBModuleStatisticsGroup");
+        auto fb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
         fb.getInputPorts()[0].connect(clientRefDevice.getSignals(search::Recursive(search::Visible()))[0]);
         config = client.saveConfiguration();
     }
@@ -4173,9 +4181,9 @@ TEST_F(NativeDeviceModulesTest, DISABLED_ClientSaveLoadRestoreServerConnectedToC
     ASSERT_EQ(clientRoot.getFunctionBlocks().getCount(), 1u);
 
     auto fb = clientRoot.getFunctionBlocks()[0];
-    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
 
-    auto signal = fb.getInputPorts()[0].getSignal();
+    auto signal = fb.getFunctionBlocks()[0].getInputPorts()[0].getSignal();
     ASSERT_TRUE(signal.assigned());
     ASSERT_EQ(signal.getGlobalId(), clientRefDevice.getSignals(search::Recursive(search::Visible()))[0].getGlobalId());
 }
@@ -4219,7 +4227,7 @@ TEST_F(NativeDeviceModulesTest, SaveLoadFunctionBlockConfig)
         fbConfig.addProperty(BoolProperty("UseMultiThreadedScheduler", true));
         fbConfig.setPropertyValue("UseMultiThreadedScheduler", false);
 
-        auto fb = clientRoot.addFunctionBlock("RefFBModuleStatistics", fbConfig);
+        auto fb = clientRoot.addFunctionBlock("RefFBModuleTrigger", fbConfig);
         config = client.saveConfiguration();
     }
 
@@ -5079,7 +5087,7 @@ TEST_P(NativeC2DStreamingTest, DISABLED_ConnectSignalWithOldProtocolVersion)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     ASSERT_THROW_MSG(mirroredInputPort.connect(clientLocalSignal),
                      SignalNotAcceptedException,
@@ -5097,13 +5105,13 @@ TEST_P(NativeC2DStreamingTest, ConnectAndRead)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
 
     // read output signal of function block to which external signal connected
     {
-        auto fbSignal = server.getFunctionBlocks()[0].getSignals()[0];
+        auto fbSignal = server.getFunctionBlocks()[0].getFunctionBlocks()[0].getSignals()[0];
         StreamReaderPtr reader = daq::StreamReader<double, uint64_t>(fbSignal, ReadTimeoutType::Any);
         {
             daq::SizeT count = 0;
@@ -5147,14 +5155,14 @@ TEST_P(NativeC2DStreamingTest, DISABLED_ConnectAndRenderSignal)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
 
     auto renderer = server.addFunctionBlock("ref_fb_module_renderer");
 
     // read output signal of function block to which external signal connected
-    auto fbSignal = server.getFunctionBlocks()[0].getSignals()[0];
+    auto fbSignal = server.getFunctionBlocks()[0].getFunctionBlocks()[0].getSignals()[0];
     renderer.getInputPorts()[0].connect(fbSignal);
 
     // read mirrored external signal directly
@@ -5175,13 +5183,13 @@ TEST_P(NativeC2DStreamingTest, ConnectAndReadGeneralized)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
 
     // read output signal of function block to which external signal connected
     {
-        auto fbSignal = server.getFunctionBlocks()[0].getSignals()[0];
+        auto fbSignal = server.getFunctionBlocks()[0].getFunctionBlocks()[0].getSignals()[0];
         StreamReaderPtr reader = daq::StreamReader<double, uint64_t>(fbSignal, ReadTimeoutType::Any);
         {
             daq::SizeT count = 0;
@@ -5233,7 +5241,7 @@ TEST_P(NativeC2DStreamingTest, DisconnectAndConnectWithParallelRPC)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
     auto mirroredExternalSignal = server.getServers()[0].getSignals()[0];
@@ -5267,7 +5275,7 @@ TEST_P(NativeC2DStreamingTest, ServerCoreEvents)
 
     MirroredSignalConfigPtr mirroredExtSig;
     SignalPtr clientLocalSignal;
-    InputPortPtr serverIp = server.getFunctionBlocks()[0].getInputPorts()[0];
+    InputPortPtr serverIp = server.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
     const ComponentPtr mirroredExtSigFolder = server.getServers()[0].getItem("Sig");
 
     std::promise<void> signalAddedPromise;
@@ -5307,7 +5315,7 @@ TEST_P(NativeC2DStreamingTest, ServerCoreEvents)
     auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     // connects external signal to server input port
     mirroredInputPort.connect(clientLocalSignal);
@@ -5350,7 +5358,7 @@ TEST_P_UNSTABLE_SKIPPED(NativeC2DStreamingTest, ClientLostConnection)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
     ASSERT_EQ(mirroredInputPort.getSignal(), clientLocalSignal);
@@ -5395,7 +5403,7 @@ TEST_P(NativeC2DStreamingTest, ServerLostConnection)
     auto mirroredDevice = client.getDevices()[0];
     const auto clientRefDevice = client.addDevice("daqref://device0");
     const auto clientLocalSignal = clientRefDevice.getSignals(search::Recursive(search::Visible()))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     mirroredInputPort.connect(clientLocalSignal);
     auto mirroredExternalSignals = server.getServers()[0].getSignals(search::Any());
@@ -5430,7 +5438,7 @@ TEST_P(NativeC2DStreamingTest, StreamingData)
     const auto mirroredDevice = client.getDevices()[0];
     const auto clientLocalDevice = client.addDevice("daqmock://phys_device");
     const auto clientLocalSignal = clientLocalDevice.getSignalsRecursive(search::LocalId("ByteStep"))[0];
-    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getInputPorts()[0];
+    const auto mirroredInputPort = mirroredDevice.getFunctionBlocks()[0].getFunctionBlocks()[0].getInputPorts()[0];
 
     const ComponentPtr mirroredExtSigFolder = server.getServers()[0].getItem("Sig");
     std::promise<void> signalAddedPromise;
@@ -5479,12 +5487,12 @@ TEST_F(NativeDeviceModulesTest, AddNestedFB)
     addNativeClientModule(client);
 
     auto dev = client.addDevice("daq.nd://127.0.0.1");
-    auto fb = dev.addFunctionBlock("RefFBModuleStatistics");
+    auto fb = dev.addFunctionBlock("RefFBModuleStatisticsGroup");
 
-    ASSERT_TRUE(fb.getAvailableFunctionBlockTypes().hasKey("RefFBModuleTrigger"));
+    ASSERT_TRUE(fb.getAvailableFunctionBlockTypes().hasKey("RefFBModuleStatisticsInstance"));
 
     FunctionBlockPtr nestedFb;
-    ASSERT_NO_THROW(nestedFb = fb.addFunctionBlock("RefFBModuleTrigger"));
+    ASSERT_NO_THROW(nestedFb = fb.addFunctionBlock("RefFBModuleStatisticsInstance"));
     ASSERT_TRUE(nestedFb.assigned());
 
     ASSERT_NO_THROW(fb.removeFunctionBlock(nestedFb));
@@ -5525,14 +5533,14 @@ TEST_F(NativeDeviceModulesTest, CommonSettingsFBOverRemote)
 TEST_F(NativeDeviceModulesTest, StatisticsFunctionBlockVersion)
 {
     const auto server = CreateServerInstance();
-    ASSERT_EQ(server.getFunctionBlocks()[0].getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(server.getFunctionBlocks()[0].getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
 
     const auto client = test_helpers::createInstance("[[none]]");
     addNativeClientModule(client);
 
     auto dev = client.addDevice("daq.nd://127.0.0.1");
     auto fb = dev.getFunctionBlocks()[0];
-    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatistics");
+    ASSERT_EQ(fb.getFunctionBlockType().getId(), "RefFBModuleStatisticsGroup");
     ASSERT_EQ(fb.getFunctionBlockType().getModuleInfo().getVersionInfo(),
               server.getFunctionBlocks()[0].getFunctionBlockType().getModuleInfo().getVersionInfo());
 }
@@ -5659,8 +5667,8 @@ TEST_F(NativeDeviceModulesTest, CyclicReference)
     auto server = CreateServerInstance();
     auto client = CreateClientInstance();
 
-    auto serverFb = server.getFunctionBlocks()[0];
-    auto clientFb = client.getDevices()[0].getFunctionBlocks()[0];
+    auto serverFb = server.getFunctionBlocks()[0].getFunctionBlocks()[0];
+    auto clientFb = client.getDevices()[0].getFunctionBlocks()[0].getFunctionBlocks()[0];
 
     ASSERT_THROW(clientFb.getInputPorts()[0].connect(clientFb.getSignals()[0]), CyclicReferenceException);
 

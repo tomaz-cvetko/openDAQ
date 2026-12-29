@@ -54,11 +54,12 @@ TEST_F(HowToTest, AddFunctionBlock)
         std::cout << functionBlockType << std::endl;
 
     // If there is no Statistics Function Block available, exit with an error
-    if (!functionBlockTypes.hasKey("RefFBModuleStatistics"))
+    if (!functionBlockTypes.hasKey("RefFBModuleStatisticsGroup"))
         ASSERT_TRUE(false) << "Function Block does not exist";
 
     // Add Function Block on the host computer
-    FunctionBlockPtr functionBlock = instance.addFunctionBlock("RefFBModuleStatistics");
+    FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    FunctionBlockPtr functionBlock = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     // Print Function Block type info
     FunctionBlockTypePtr functionBlockType = functionBlock.getFunctionBlockType();
@@ -77,18 +78,19 @@ TEST_F(HowToTest, ConfigureFunctionBlock)
     DevicePtr device = instance.addDevice("daqref://device0");
 
     // Add Function Block on the host computer
-    FunctionBlockPtr functionBlock = instance.addFunctionBlock("RefFBModuleStatistics");
+    FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    FunctionBlockPtr functionBlock = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     // List properties of the Function Block
-    ListPtr<IProperty> functionBlockProperties = functionBlock.getVisibleProperties();
+    ListPtr<IProperty> functionBlockProperties = statisticsGroup.getVisibleProperties();
     for (const auto& prop : functionBlockProperties)
         std::cout << prop.getName() << std::endl;
 
     // Print current block size
-    Int currentBlockSize = functionBlock.getPropertyValue("BlockSize");
+    Int currentBlockSize = statisticsGroup.getPropertyValue("BlockSize");
     std::cout << "Current block size is " << currentBlockSize << std::endl;
     // Configure the properties of the Function Block
-    functionBlock.setPropertyValue("BlockSize", 100);
+    statisticsGroup.setPropertyValue("BlockSize", 100);
 
     // Connect the first Signal of the first Channel from the Device to the first Input Port on the Function Block
     functionBlock.getInputPorts()[0].connect(device.getChannels()[0].getSignals()[0]);
@@ -98,7 +100,7 @@ TEST_F(HowToTest, ConfigureFunctionBlock)
     // Get the output Signal of the Function Block
     SignalPtr outputSignal = functionBlock.getSignals()[0];
 
-    std::cout << outputSignal.getDescriptor().getName() << std::endl;
+    std::cout << outputSignal.getName() << std::endl;
 }
 
 // Corresponding document: Antora/modules/howto_guides/pages/howto_save_load_configuration.adoc

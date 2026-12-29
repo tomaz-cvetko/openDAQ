@@ -79,7 +79,8 @@ TEST_F(QuickStartTest, QuickStartAppStatistics)
     daq::DevicePtr device = instance.addDevice("daq.opcua://127.0.0.1");
     ASSERT_TRUE(device.assigned());
 
-    daq::FunctionBlockPtr statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    daq::FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    daq::FunctionBlockPtr statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
     statistics.getInputPorts()[0].connect(device.getSignalsRecursive()[0]);
     const daq::ChannelPtr sineChannel = device.getChannels()[0];
 

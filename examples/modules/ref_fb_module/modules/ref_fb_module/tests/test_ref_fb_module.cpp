@@ -164,8 +164,8 @@ TEST_F(RefFbModuleTest, GetAvailableComponentTypes)
     ASSERT_EQ(functionBlockTypes.getCount(), 9u);
 #endif
 
-    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleStatistics"));
-    ASSERT_EQ("RefFBModuleStatistics", functionBlockTypes.get("RefFBModuleStatistics").getId());
+    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleStatisticsGroup"));
+    ASSERT_EQ("RefFBModuleStatisticsInstance", functionBlockTypes.get("RefFBModuleStatisticsGroup").getCommonSettingsTypeId());
 
     ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModulePowerReader"));
     ASSERT_EQ("RefFBModulePowerReader", functionBlockTypes.get("RefFBModulePowerReader").getId());
@@ -176,8 +176,8 @@ TEST_F(RefFbModuleTest, GetAvailableComponentTypes)
     ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleFFTGroup"));
     ASSERT_EQ("RefFBModuleFFTInstance", functionBlockTypes.get("RefFBModuleFFTGroup").getCommonSettingsTypeId());
 
-    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleClassifier"));
-    ASSERT_EQ("RefFBModuleClassifier", functionBlockTypes.get("RefFBModuleClassifier").getId());
+    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleClassifierGroup"));
+    ASSERT_EQ("RefFBModuleClassifierInstance", functionBlockTypes.get("RefFBModuleClassifierGroup").getCommonSettingsTypeId());
 
     ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleTrigger"));
     ASSERT_EQ("RefFBModuleTrigger", functionBlockTypes.get("RefFBModuleTrigger").getId());
@@ -279,7 +279,7 @@ TEST_F(RefFbModuleTest, CreateFunctionBlockStatistics)
 {
     const auto module = CreateModule();
 
-    auto fb = module.createFunctionBlock("RefFBModuleStatistics", nullptr, "Id");
+    auto fb = module.createFunctionBlock("RefFBModuleStatisticsGroup", nullptr, "Id").addFunctionBlock("RefFBModuleStatisticsInstance");
     ASSERT_TRUE(fb.assigned());
 }
 
@@ -287,7 +287,7 @@ TEST_F(RefFbModuleTest, StatisticsNumOfSignals)
 {
     auto module = CreateModule();
 
-    auto fb = module.createFunctionBlock("RefFBModuleStatistics", nullptr, "Id");
+    auto fb = module.createFunctionBlock("RefFBModuleStatisticsGroup", nullptr, "Id").addFunctionBlock("RefFBModuleStatisticsInstance");
     ASSERT_EQ(fb.getSignals(search::Recursive(search::Any())).getCount(), 3u);
 }
 
@@ -295,7 +295,7 @@ TEST_F(RefFbModuleTest, CreateFunctionBlockClassifier)
 {
     const auto module = CreateModule();
 
-    auto fb = module.createFunctionBlock("RefFBModuleClassifier", nullptr, "Id");
+    auto fb = module.createFunctionBlock("RefFBModuleClassifierGroup", nullptr, "Id").addFunctionBlock("RefFBModuleClassifierInstance");
     ASSERT_TRUE(fb.assigned());
 }
 
@@ -317,9 +317,7 @@ TEST_F(RefFbModuleTest, AddFunctionBlockBackwardsCompat)
         instance.getModuleManager().addModule(refFbs);
     }
 
-    instance.addFunctionBlock("ref_fb_module_classifier");
     // instance.addFunctionBlock("ref_fb_module_renderer");
-    instance.addFunctionBlock("ref_fb_module_statistics");
     instance.addFunctionBlock("ref_fb_module_trigger");
 }
 
@@ -415,10 +413,12 @@ TEST_F(RefFbModuleTest, StatisticsWithReferenceDomainOffset)
     auto help = ReferenceDomainOffsetHelper(10);
 
     // Create function block
-    auto fb = help.module.createFunctionBlock("RefFBModuleStatistics", nullptr, "FB");
+    auto group = help.module.createFunctionBlock("RefFBModuleStatisticsGroup", nullptr, "FB");
+    auto fb = group.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     // Set input (port) and output (signal) of the function block
     fb.getInputPorts()[0].connect(help.signal);
+    help.context.getScheduler().waitAll();  // the reader drops what arrives before it is configured
 
     // Call helper method
     auto domainData = help.sendAndReceive(fb.getSignals()[0]);
@@ -462,12 +462,13 @@ TEST_F(RefFbModuleTest, ClassifierWithReferenceDomainOffset)
     auto help = ReferenceDomainOffsetHelper(100);
 
     // Create function block
-    auto fb = help.module.createFunctionBlock("RefFBModuleClassifier", nullptr, "FB");
-    fb.setPropertyValue("BlockSize", 5);
+    auto group = help.module.createFunctionBlock("RefFBModuleClassifierGroup", nullptr, "FB");
+    auto fb = group.addFunctionBlock("RefFBModuleClassifierInstance");
+    group.setPropertyValue("BlockSize", 5);
 
     // Set input (port) and output (signal) of the function block
     fb.getInputPorts()[0].connect(help.signal);
-    auto reader = PacketReader(fb.getSignals()[0]);
+    help.context.getScheduler().waitAll();  // the reader drops what arrives before it is configured
 
     // Call helper method
     auto domainData = help.sendAndReceive(fb.getSignals()[0]);

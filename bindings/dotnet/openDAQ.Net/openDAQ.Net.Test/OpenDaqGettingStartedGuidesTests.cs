@@ -137,7 +137,8 @@ public class OpenDaqGettingStartedGuidesTests : OpenDAQTestsBase
         renderer.GetInputPorts()[0].Connect(signal);
 
         // Create an instance of the statistics function block
-        var statistics = instance.AddFunctionBlock("RefFBModuleStatistics");
+        var statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+        var statistics = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 
         // Connect the first output signal of the device to the statistics
         statistics.GetInputPorts()[0].Connect(signal);

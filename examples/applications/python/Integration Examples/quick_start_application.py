@@ -68,7 +68,8 @@ renderer = instance.add_function_block('RefFBModuleRenderer')
 renderer.input_ports[0].connect(signal)
 
 # Create an instance of the statistics function block
-statistics = instance.add_function_block('RefFBModuleStatistics')
+statistics_group = instance.add_function_block('RefFBModuleStatisticsGroup')
+statistics = statistics_group.add_function_block('RefFBModuleStatisticsInstance')
 # Connect the first output signal of the device to the statistics
 statistics.input_ports[0].connect(signal)
 # Connect the first output signal of the statistics to the renderer

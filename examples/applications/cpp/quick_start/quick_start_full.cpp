@@ -109,7 +109,8 @@ int main(int /*argc*/, const char* /*argv*/[])
     renderer.getInputPorts()[0].connect(signal);
 
     // Create an instance of the statistics function block
-    daq::FunctionBlockPtr statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    daq::FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    daq::FunctionBlockPtr statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     // Connect the first output signal of the device to the statistics
     statistics.getInputPorts()[0].connect(signal);

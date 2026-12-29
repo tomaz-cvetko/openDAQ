@@ -42,7 +42,8 @@ TEST_F(ExamplesTest, FunctionBlock)
 	
     const InstancePtr instance = Instance();
     DevicePtr device = instance.addDevice("daqref://device0");
-    FunctionBlockPtr statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    FunctionBlockPtr statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     const ChannelPtr sineChannel = device.getChannels()[0];
     const SignalPtr sineSignal = sineChannel.getSignals()[0];

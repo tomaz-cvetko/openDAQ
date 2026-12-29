@@ -307,7 +307,7 @@ public:
         const auto refDevice = instance.addDevice("daqref://device0");
 
         addRefFBModule(instance);
-        refDevice.addFunctionBlock("RefFBModuleStatistics");
+        refDevice.addFunctionBlock("RefFBModuleStatisticsGroup").addFunctionBlock("RefFBModuleStatisticsInstance");
 
         auto structureProtocolType = std::get<0>(GetParam());
 

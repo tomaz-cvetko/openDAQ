@@ -76,16 +76,15 @@ public:
     }
 
     // The LT and native pseudo-devices encode the remote path in the local id with '#' or '*' instead of '/'
-    static bool isMockCh1Signal(const SignalPtr& signal, const std::string& signalName)
+    static bool idEndsWith(const SignalPtr& signal, const std::string& suffix)
     {
         std::string id = signal.getGlobalId();
         std::replace_if(id.begin(), id.end(), [](char c) { return c == '#' || c == '*'; }, '/');
-        const std::string suffix = "/mockch1/Sig/" + signalName;
         return id.size() >= suffix.size() && id.compare(id.size() - suffix.size(), suffix.size(), suffix) == 0;
     }
 
     // Several channels carry identically named signals and only mockch1 generates packets: a mockch1 signal is matched
-    // by its id, any other signal by its descriptor name, which then has to be unique
+    // by its id, any other signal by its local id or descriptor name, which then has to be unique
     SignalPtr findSignal(const DevicePtr& device, const std::string& signalName)
     {
         SignalPtr byName;
@@ -94,9 +93,9 @@ public:
         {
             if (!signal.getDescriptor().assigned())
                 continue;
-            if (isMockCh1Signal(signal, signalName))
+            if (idEndsWith(signal, "/mockch1/Sig/" + signalName))
                 return signal;
-            if (signal.getDescriptor().getName() == signalName)
+            if (signal.getDescriptor().getName() == signalName || idEndsWith(signal, "/Sig/" + signalName))
             {
                 byName = signal;
                 ++byNameCount;
@@ -686,9 +685,8 @@ protected:
 
         const auto mockDevice = instance.addDevice("daqmock://phys_device");
 
-        const auto statisticsFb = instance.addFunctionBlock("RefFBModuleStatistics");
-        statisticsFb.setPropertyValue("DomainSignalType", 1);  // 1 - Explicit
-        statisticsFb.getInputPorts()[0].connect(getSignal(instance, "ByteStep"));
+        const auto triggerFb = instance.addFunctionBlock("RefFBModuleTrigger");
+        triggerFb.getInputPorts()[0].connect(getSignal(instance, "ByteStep"));
 
         auto streamingServer = std::get<0>(GetParam());
         test_helpers::addServer(instance, streamingServer);
@@ -701,25 +699,27 @@ protected:
 
 TEST_P(StreamingAsyncSignalTest, SigWithExplicitDomain)
 {
-    const size_t packetsToRead = 10;
+    const size_t packetsToGenerate = 10;
+    // Every packet is a ramp from 0 to 9 that switches the trigger off and on; the first 0 finds it off already
+    const size_t packetsToRead = 1 + 2 * packetsToGenerate - 1;  // the first is an event packet
 
-    auto mirroredSignalPtr = getSignal(clientInstance, "ByteStep/Avg").template asPtr<IMirroredSignalConfig>();
+    auto mirroredSignalPtr = getSignal(clientInstance, "output").template asPtr<IMirroredSignalConfig>();
     std::promise<StringPtr> subscribeCompletePromise;
     std::future<StringPtr> subscribeCompleteFuture;
     const auto subscribeCompleteAck = test_helpers::setupSubscribeAckHandler(subscribeCompletePromise, subscribeCompleteFuture, mirroredSignalPtr);
 
-    auto serverReader = createServerReader("ByteStep/Avg");
-    auto clientReader = createClientReader("ByteStep/Avg");
+    auto serverReader = createServerReader("output");
+    auto clientReader = createClientReader("output");
 
     ASSERT_TRUE(test_helpers::waitForAcknowledgement(subscribeCompleteFuture));
 
-    generatePackets(packetsToRead);
+    generatePackets(packetsToGenerate);
 
-    auto serverReceivedPackets = test_helpers::tryReadPackets(serverReader, packetsToRead + 1);
-    auto clientReceivedPackets = test_helpers::tryReadPackets(clientReader, packetsToRead + 1);
+    auto serverReceivedPackets = test_helpers::tryReadPackets(serverReader, packetsToRead);
+    auto clientReceivedPackets = test_helpers::tryReadPackets(clientReader, packetsToRead);
 
-    EXPECT_EQ(serverReceivedPackets.getCount(), packetsToRead + 1);
-    EXPECT_EQ(clientReceivedPackets.getCount(), packetsToRead + 1);
+    EXPECT_EQ(serverReceivedPackets.getCount(), packetsToRead);
+    EXPECT_EQ(clientReceivedPackets.getCount(), packetsToRead);
     EXPECT_TRUE(test_helpers::packetsEqual(serverReceivedPackets, clientReceivedPackets));
 }
 

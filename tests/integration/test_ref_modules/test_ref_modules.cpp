@@ -217,8 +217,9 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceStatisticsRenderer)
 
     const auto rendererFb = instance.addFunctionBlock("RefFBModuleRenderer");
     rendererFb.setPropertyValue("Duration", 10.0);
-    const auto statisticsFb = instance.addFunctionBlock("RefFBModuleStatistics");
-    statisticsFb.setPropertyValue("BlockSize", 20);
+    const auto statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto statisticsFb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
+    statisticsGroup.setPropertyValue("BlockSize", 20);
 
     const auto deviceChannel = device.getChannels()[0];
     deviceChannel.setPropertyValue("Frequency", 10.0);
@@ -235,13 +236,6 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceStatisticsRenderer)
     rendererInputPort1.connect(rmsSignal);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(10000));
-
-/*    statisticsFb.setPropertyValue("DomainSignalType", 1);
-    statisticsFb.setPropertyValue("BlockSize", 50);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5000));
-
-    statisticsFb.setPropertyValue("DomainSignalType", 2);
-    std::this_thread::sleep_for(std::chrono::milliseconds(5000));*/
 }
 
 TEST_F(RefModulesTest, DISABLED_RunDeviceStatisticsRendererDeviceRemove)
@@ -251,7 +245,8 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceStatisticsRendererDeviceRemove)
     const auto device = instance.addDevice("daqref://device1");
 
     const auto rendererFb = instance.addFunctionBlock("RefFBModuleRenderer");
-    const auto statisticsFb = instance.addFunctionBlock("RefFBModuleStatistics");
+    const auto statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto statisticsFb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     const auto deviceChannel = device.getChannels()[0];
     const auto deviceSignal = deviceChannel.getSignals()[0];
@@ -267,7 +262,7 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceStatisticsRendererDeviceRemove)
     rendererInputPort1.connect(statisticsSignal);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-    instance.removeFunctionBlock(statisticsFb);
+    instance.removeFunctionBlock(statisticsGroup);
     std::this_thread::sleep_for(std::chrono::milliseconds(2000));
     instance.removeDevice(device);
     ASSERT_EQ(rendererFb.getInputPorts().getCount(), 1u);
@@ -290,8 +285,9 @@ TEST_F(RefModulesTest, DISABLED_RendererSync)
     rendererFb.setPropertyValue("Duration", 10.0);
     rendererFb.setPropertyValue("SingleXAxis", True);
 
-    const auto statisticsFb = instance.addFunctionBlock("RefFBModuleStatistics");
-    statisticsFb.setPropertyValue("BlockSize", 5);
+    const auto statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    const auto statisticsFb = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
+    statisticsGroup.setPropertyValue("BlockSize", 5);
 
     const auto deviceSignal0 = deviceChannel0.getSignals()[0];
     const auto avgSignal = statisticsFb.getSignals()[0];
@@ -647,26 +643,18 @@ TEST_F(RefModulesTest, ClassifierRuleForSync)
 
     const auto classifierDomainRule = classifierDomainSignalDescription.getRule();
 
-    // Check Explicit Rule
-    ASSERT_EQ(classifierDomainRule.getType(), DataRuleType::Explicit);
+    ASSERT_EQ(classifierDomainRule.getType(), DataRuleType::Linear);
 }
 
-TEST_F(RefModulesTest, ClassifierRuleForAsync)
+TEST_F(RefModulesTest, ClassifierNeedsALinearDomain)
 {
     ClassifierTestHelper helper;
     helper.setUp(daq::SampleType::UInt64, Range(-10, 10), false);
-
-    // send packet to trigger classifier
     helper.sendPacket(helper.createDataPacket(1));
 
-    const auto classifierSignal = helper.getOutputSignal();
-    const auto classifierSignalDescription = classifierSignal.getDescriptor();
-    const auto classifierDomainSignalDescription = classifierSignal.getDomainSignal().getDescriptor();
-
-    const auto classifierDomainRule = classifierDomainSignalDescription.getRule();
-
-    // Check Explicit Rule
-    ASSERT_EQ(classifierDomainRule.getType(), DataRuleType::Explicit);
+    const auto status = helper.getClassifier().getStatusContainer();
+    ASSERT_EQ(status.getStatus("ComponentStatus").getValue(), "Error");
+    ASSERT_FALSE(helper.getOutputSignal().getDescriptor().assigned());
 }
 
 TEST_F(RefModulesTest, ClassifierRangeSize)
@@ -685,7 +673,7 @@ TEST_F(RefModulesTest, ClassifierRangeSize)
     ASSERT_EQ(signalDimension.getLabels(), List<Float>(-3, -2, -1, 0, 1, 2, 3));
 }
 
-TEST_F(RefModulesTest, ClassifierRangeSizeCustomClassCount)
+TEST_F(RefModulesTest, ClassifierRangeSizeCustomClassWidth)
 {
     ClassifierTestHelper helper;
     helper.setUp(daq::SampleType::UInt64, Range(-5, 5));
@@ -693,8 +681,8 @@ TEST_F(RefModulesTest, ClassifierRangeSizeCustomClassCount)
     // send packet to trigger classifier
     helper.sendPacket(helper.createDataPacket(1));
 
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("ClassCount", 4);
+    const auto classifierGroup = helper.getGroup();
+    classifierGroup.setPropertyValue("ClassWidth", 4);
 
     const auto classifierSignal = helper.getOutputSignal();
     const auto classifierSignalDescription = classifierSignal.getDescriptor();
@@ -711,9 +699,9 @@ TEST_F(RefModulesTest, ClassifierRangeSizeCustomClasses)
     // send packet to trigger classifier
     helper.sendPacket(helper.createDataPacket(1));
 
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("UseCustomClasses", true);
-    classifierFb.setPropertyValue("CustomClassList", List<Float>(0, 1, 10, 100));
+    const auto classifierGroup = helper.getGroup();
+    classifierGroup.setPropertyValue("UseCustomClasses", true);
+    classifierGroup.setPropertyValue("CustomClassList", List<Float>(0, 1, 10, 100));
 
     const auto classifierSignal = helper.getOutputSignal();
     const auto classifierSignalDescription = classifierSignal.getDescriptor();
@@ -735,13 +723,13 @@ TEST_F(RefModulesTest, ClassifierCheckSyncData)
     ClassifierTestHelper helper;
     helper.setUp(inputSignalSampleType, inputSignalRange, inputSignalSync);
 
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("BlockSize", 5);
-    classifierFb.setPropertyValue("ClassCount", 1);
+    const auto classifierGroup = helper.getGroup();
+    classifierGroup.setPropertyValue("BlockSize", 5);
+    classifierGroup.setPropertyValue("ClassWidth", 1);
 
     auto reader = BlockReader<OutputSignalType>(helper.getOutputSignal(), 1);
 
-    auto dataPacket = helper.createDataPacket(5);
+    auto dataPacket = helper.createDataPacket(5, helper.blockStart);
     auto dataPtr = static_cast<InputSignalType*>(dataPacket.getData());
     dataPtr[0] = 0;
     dataPtr[1] = 5;
@@ -787,13 +775,13 @@ TEST_F(RefModulesTest, ClassifierCheckSyncMultiData)
     ClassifierTestHelper helper;
     helper.setUp(inputSignalSampleType, inputSignalRange, inputSignalSync);
 
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("BlockSize", 5);
-    classifierFb.setPropertyValue("ClassCount", 1);
+    const auto classifierGroup = helper.getGroup();
+    classifierGroup.setPropertyValue("BlockSize", 5);
+    classifierGroup.setPropertyValue("ClassWidth", 1);
 
     auto reader = BlockReader<OutputSignalType>(helper.getOutputSignal(), 1);
 
-    auto dataPacket = helper.createDataPacket(10);
+    auto dataPacket = helper.createDataPacket(10, helper.blockStart);
     auto dataPtr = static_cast<InputSignalType*>(dataPacket.getData());
     // first input packet
     dataPtr[0] = 0;
@@ -817,12 +805,6 @@ TEST_F(RefModulesTest, ClassifierCheckSyncMultiData)
         firstBlockCnt = 1;
     }
     ASSERT_EQ(firstBlockCnt, 1u);
-
-    // trigger new reader in classifier
-    auto triggerDataPacket = helper.createDataPacket(1);
-    auto triggerDataPtr = static_cast<InputSignalType*>(triggerDataPacket.getData());
-    triggerDataPtr[0] = 0;
-    helper.sendPacket(triggerDataPacket);
 
     // reading second output block
     size_t secondBlockCnt = 1;
@@ -860,13 +842,13 @@ TEST_F(RefModulesTest, ClassifierCheckDataWithCustomClass)
     ClassifierTestHelper helper;
     helper.setUp(inputSignalSampleType, inputSignalRange, inputSignalSync);
 
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("BlockSize", 5);
-    classifierFb.setPropertyValue("ClassCount", 2);
+    const auto classifierGroup = helper.getGroup();
+    classifierGroup.setPropertyValue("BlockSize", 5);
+    classifierGroup.setPropertyValue("ClassWidth", 2);
 
     auto reader = BlockReader<OutputSignalType>(helper.getOutputSignal(), 1);
 
-    auto dataPacket = helper.createDataPacket(5);
+    auto dataPacket = helper.createDataPacket(5, helper.blockStart);
     auto dataPtr = static_cast<InputSignalType*>(dataPacket.getData());
     dataPtr[0] = 0;
     dataPtr[1] = 5;
@@ -911,14 +893,14 @@ TEST_F(RefModulesTest, ClassifierCheckDataWithCustomClassList)
     ClassifierTestHelper helper;
     helper.setUp(inputSignalSampleType, inputSignalRange, inputSignalSync);
 
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("UseCustomClasses", true);
-    classifierFb.setPropertyValue("BlockSize", 5);
-    classifierFb.setPropertyValue("CustomClassList", List<Float>(0, 25, 50, 100));
+    const auto classifierGroup = helper.getGroup();
+    classifierGroup.setPropertyValue("UseCustomClasses", true);
+    classifierGroup.setPropertyValue("BlockSize", 5);
+    classifierGroup.setPropertyValue("CustomClassList", List<Float>(0, 25, 50, 100));
 
     auto reader = BlockReader<OutputSignalType>(helper.getOutputSignal(), 1);
 
-    auto dataPacket = helper.createDataPacket(5);
+    auto dataPacket = helper.createDataPacket(5, helper.blockStart);
     auto dataPtr = static_cast<InputSignalType*>(dataPacket.getData());
     dataPtr[0] = 0;
     dataPtr[1] = 5;
@@ -946,123 +928,6 @@ TEST_F(RefModulesTest, ClassifierCheckDataWithCustomClassList)
 
     // check that all values are in first interval from 0 to 25
     ASSERT_EQ(outputData[0], 1.0);
-}
-
-TEST_F(RefModulesTest, ClassifierAsyncData)
-{
-    using InputSignalType = Int;
-    using OutputSignalType = Float;
-
-    SampleType inputSignalSampleType = SampleType::Int64;
-    auto inputSignalRange = Range(0, 20);
-    bool inputSignalSync = false;
-
-    ClassifierTestHelper helper;
-    helper.setUp(inputSignalSampleType, inputSignalRange, inputSignalSync);
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("UseCustomClasses", true);
-    classifierFb.setPropertyValue("BlockSize", 5);
-    classifierFb.setPropertyValue("CustomClassList", List<Float>(0, 25, 50, 100));
-
-    auto reader = BlockReader<OutputSignalType>(helper.getOutputSignal(), 1);
-
-    auto dataPacket = helper.createDataPacket(6);
-    auto dataPtr = static_cast<InputSignalType*>(dataPacket.getData());
-    dataPtr[0] = 0;
-    dataPtr[1] = 5;
-    dataPtr[2] = 10;
-    dataPtr[3] = 15;
-    dataPtr[4] = 20;
-    dataPtr[5] = 25; // + 1 to add a markup of next block
-    helper.sendPacket(dataPacket);
-
-    size_t blockCnt = 1;
-    std::vector<OutputSignalType> outputData(4);
-
-    while (reader.read(outputData.data(), &blockCnt, 500).getReadStatus() == ReadStatus::Event)
-    {
-        blockCnt = 1;
-    }
-    ASSERT_EQ(blockCnt, 1u);
-
-    // check that sum of output values is eqauled to 1
-    OutputSignalType valuesSum = 0;
-    for (size_t i = 0; i < 4; i++)
-        valuesSum += outputData[i];
-
-    ASSERT_EQ(valuesSum, 1.0);
-
-    // check that all values are in first interval from 0 to 25
-    ASSERT_EQ(outputData[0], 1.0);
-}
-
-TEST_F(RefModulesTest, ClassifierCheckAsyncMultiData)
-{
-    using InputSignalType = Int;
-    using OutputSignalType = Float;
-
-    SampleType inputSignalSampleType = SampleType::Int64;
-    auto inputSignalRange = Range(0, 4);
-    bool inputSignalSync = false;
-
-    ClassifierTestHelper helper;
-    helper.setUp(inputSignalSampleType, inputSignalRange, inputSignalSync);
-
-    const auto classifierFb = helper.getClassifier();
-    classifierFb.setPropertyValue("BlockSize", 5);
-    classifierFb.setPropertyValue("ClassCount", 1);
-
-    auto reader = BlockReader<OutputSignalType>(helper.getOutputSignal(), 1);
-
-    auto dataPacket = helper.createDataPacket(11);
-    auto dataPtr = static_cast<InputSignalType*>(dataPacket.getData());
-    // first input packet
-    dataPtr[0] = 0;
-    dataPtr[1] = 1;
-    dataPtr[2] = 2;
-    dataPtr[3] = 3;
-    dataPtr[4] = 4;
-    // second input packet
-    dataPtr[5] = 0;
-    dataPtr[6] = 1;
-    dataPtr[7] = 2;
-    dataPtr[8] = 3;
-    dataPtr[9] = 4;
-    // second packet finish markup
-    dataPtr[10] = 5;
-    helper.sendPacket(dataPacket);
-
-    // reading first output block
-    size_t firstBlockCnt = 1;
-    std::vector<OutputSignalType> firstOutputData(5);
-    while (reader.read(firstOutputData.data(), &firstBlockCnt, 200).getReadStatus() == ReadStatus::Event)
-    {
-        firstBlockCnt = 1;
-    }
-    ASSERT_EQ(firstBlockCnt, 1u);
-
-    // reading second output block
-    size_t secondBlockCnt = 1;
-    std::vector<OutputSignalType> secondOutputData(5);
-    while (reader.read(secondOutputData.data(), &secondBlockCnt, 200).getReadStatus() == ReadStatus::Event)
-    {
-        secondBlockCnt = 1;
-    }
-    ASSERT_EQ(secondBlockCnt, 1u);
-
-    // check that values are in expected intervals for first result
-    ASSERT_EQ(firstOutputData[0], 0.2);
-    ASSERT_EQ(firstOutputData[1], 0.2);
-    ASSERT_EQ(firstOutputData[2], 0.2);
-    ASSERT_EQ(firstOutputData[3], 0.2);
-    ASSERT_EQ(firstOutputData[4], 0.2);
-
-    // check that values are in expected intervals for second result
-    ASSERT_EQ(secondOutputData[0], 0.2);
-    ASSERT_EQ(secondOutputData[1], 0.2);
-    ASSERT_EQ(secondOutputData[2], 0.2);
-    ASSERT_EQ(secondOutputData[3], 0.2);
-    ASSERT_EQ(secondOutputData[4], 0.2);
 }
 
 TEST_F(RefModulesTest, ScalingFbStatuses)

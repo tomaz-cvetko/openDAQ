@@ -19,7 +19,8 @@ int main(int /*argc*/, const char* /*argv*/[])
     auto device = instance.addDevice("daqref://device0");
 
     // Add statistics and renderer function block
-    FunctionBlockPtr statistics = instance.addFunctionBlock("RefFBModuleStatistics");
+    FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    FunctionBlockPtr statistics = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
     FunctionBlockPtr renderer = instance.addFunctionBlock("RefFBModuleRenderer");
 
     // Set renderer to draw 2.5s of data

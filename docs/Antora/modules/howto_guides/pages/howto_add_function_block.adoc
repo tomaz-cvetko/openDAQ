@@ -77,6 +77,9 @@ foreach (string functionBlockTypeName in functionBlockTypes.Keys)
 To create and add a Function Block, specify its id in the add Function Block method. If there is no such
 Function Block available, the method will fail. The result is the Function Block object.
 
+A Function Block can nest others. The Statistics group holds the settings; each Statistics Function Block added to it
+processes one Signal with them.
+
 [tabs]
 ====
 Cpp::
@@ -84,21 +87,24 @@ Cpp::
 [source,cpp]
 ----
 // Add Function Block on the host computer
-FunctionBlockPtr functionBlock = instance.addFunctionBlock("RefFBModuleStatistics");
+FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+FunctionBlockPtr functionBlock = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 ----
 Python::
 +
 [source,python]
 ----
 # Add Function Block on the host computer
-function_block = instance.add_function_block("RefFBModuleStatistics")
+statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+function_block = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
 ----
 C#::
 +
 [source,csharp]
 ----
 // Add Function Block on the host computer
-FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 ----
 ====
 
@@ -173,11 +179,12 @@ int main()
         std::cout << functionBlockType << std::endl;
 
     // If there is no Statistics Function Block available, exit with an error
-    if (!functionBlockTypes.hasKey("RefFBModuleStatistics"))
+    if (!functionBlockTypes.hasKey("RefFBModuleStatisticsGroup"))
         return 1;
 
     // Add Function Block on the host computer
-    FunctionBlockPtr functionBlock = instance.addFunctionBlock("RefFBModuleStatistics");
+    FunctionBlockPtr statisticsGroup = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
+    FunctionBlockPtr functionBlock = statisticsGroup.addFunctionBlock("RefFBModuleStatisticsInstance");
 
     // Print Function Block type info
     FunctionBlockTypePtr functionBlockType = functionBlock.getFunctionBlockType();
@@ -206,12 +213,13 @@ for function_block_type in function_block_types.keys():
     print(function_block_type)
 
 # If there is no Statistics Function Block available, exit with an error
-if not "RefFBModuleStatistics" in function_block_types.keys():
+if not "RefFBModuleStatisticsGroup" in function_block_types.keys():
     print('Function block not found')
     exit(1)
 
 # Add Function Block on the host computer
-function_block = instance.add_function_block("RefFBModuleStatistics")
+statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+function_block = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
 
 # Print Function Block type info
 function_block_type = function_block.function_block_type
@@ -239,11 +247,12 @@ foreach (string functionBlockTypeName in functionBlockTypes.Keys)
     Console.WriteLine(functionBlockTypeName);
 
 // If there is no Statistics Function Block available, exit with an error
-if (!functionBlockTypes.ContainsKey("RefFBModuleStatistics"))
+if (!functionBlockTypes.ContainsKey("RefFBModuleStatisticsGroup"))
     return 1;
 
 // Add Function Block on the host computer
-FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 
 // Print Function Block type info
 FunctionBlockType functionBlockType = functionBlock.FunctionBlockType;

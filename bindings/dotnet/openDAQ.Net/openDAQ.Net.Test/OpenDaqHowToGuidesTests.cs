@@ -311,14 +311,16 @@ public class OpenDaqHowToGuidesTests : OpenDAQTestsBase
     public void Test_0102_FunctionBlockAddingAddTest()
     {
         // Add Function Block on the host computer
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+        FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
     }
 
     [Test]
     [Category(SKIP_SETUP_DEVICE)]
     public void Test_0103_FunctionBlockAddingGetTypeInformationTest()
     {
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+        FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 
         FunctionBlockType functionBlockType = functionBlock.FunctionBlockType;
         Console.WriteLine(functionBlockType.Id);
@@ -342,11 +344,12 @@ public class OpenDaqHowToGuidesTests : OpenDAQTestsBase
             Console.WriteLine(functionBlockTypeName);
 
         // If there is no Statistics Function Block available, exit with an error
-        if (!functionBlockTypes.ContainsKey("RefFBModuleStatistics"))
+        if (!functionBlockTypes.ContainsKey("RefFBModuleStatisticsGroup"))
             return 1;
 
         // Add Function Block on the host computer
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+        FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 
         // Print Function Block type info
         FunctionBlockType functionBlockType = functionBlock.FunctionBlockType;
@@ -367,9 +370,9 @@ public class OpenDaqHowToGuidesTests : OpenDAQTestsBase
     [Category(SKIP_SETUP_DEVICE)]
     public void Test_0201_FunctionBlockConfigureGetVisiblePropertiesTest()
     {
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
 
-        IListObject<Property> functionBlockProperties = functionBlock.VisibleProperties;
+        IListObject<Property> functionBlockProperties = statisticsGroup.VisibleProperties;
         foreach (var prop in functionBlockProperties)
             Console.WriteLine(prop.Name);
     }
@@ -378,17 +381,18 @@ public class OpenDaqHowToGuidesTests : OpenDAQTestsBase
     [Category(SKIP_SETUP_DEVICE)]
     public void Test_0202_FunctionBlockConfigureGetAndSetPropertyValueTest()
     {
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
 
-        long currentBlockSize = functionBlock.GetPropertyValue("BlockSize");
+        long currentBlockSize = statisticsGroup.GetPropertyValue("BlockSize");
         Console.WriteLine($"Current block size is {currentBlockSize}");
-        functionBlock.SetPropertyValue("BlockSize", 100);
+        statisticsGroup.SetPropertyValue("BlockSize", 100);
     }
 
     [Test]
     public void Test_0203_FunctionBlockConfigureConnectInputPortsTest()
     {
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+        FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 
         functionBlock.GetInputPorts()[0].Connect(device.GetChannels()[0].GetSignals()[0]);
         Signal outputSignal = functionBlock.GetSignals()[0];
@@ -408,18 +412,19 @@ public class OpenDaqHowToGuidesTests : OpenDAQTestsBase
         Device device = instance.AddDevice("daqref://device0");
 
         // Add Function Block on the host computer
-        FunctionBlock functionBlock = instance.AddFunctionBlock("RefFBModuleStatistics");
+        FunctionBlock statisticsGroup = instance.AddFunctionBlock("RefFBModuleStatisticsGroup");
+        FunctionBlock functionBlock = statisticsGroup.AddFunctionBlock("RefFBModuleStatisticsInstance");
 
         // List properties of the Function Block
-        IListObject<Property> functionBlockProperties = functionBlock.VisibleProperties;
+        IListObject<Property> functionBlockProperties = statisticsGroup.VisibleProperties;
         foreach (var prop in functionBlockProperties)
             Console.WriteLine(prop.Name);
 
         // Print current block size
-        long currentBlockSize = functionBlock.GetPropertyValue("BlockSize");
+        long currentBlockSize = statisticsGroup.GetPropertyValue("BlockSize");
         Console.WriteLine($"Current block size is {currentBlockSize}");
         // Configure the properties of the Function Block
-        functionBlock.SetPropertyValue("BlockSize", 100);
+        statisticsGroup.SetPropertyValue("BlockSize", 100);
 
         // Connect the first Signal of the first Channel from the Device to the first Input Port on the Function Block
         functionBlock.GetInputPorts()[0].Connect(device.GetChannels()[0].GetSignals()[0]);
@@ -429,7 +434,7 @@ public class OpenDaqHowToGuidesTests : OpenDAQTestsBase
         // Get the output Signal of the Function Block
         Signal outputSignal = functionBlock.GetSignals()[0];
 
-        Console.WriteLine(outputSignal.Descriptor.Name);
+        Console.WriteLine(outputSignal.Name);
     }
 
     #endregion Configure function block

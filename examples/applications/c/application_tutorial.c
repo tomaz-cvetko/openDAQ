@@ -252,13 +252,21 @@ int main()
 
     daqReleaseRef(typeId);
 
-    // Adding Statistics function block
-    daqString_createString(&typeId, "RefFBModuleStatistics");
+    // Adding the group with the settings, and a Statistics function block nested in it
+    daqString_createString(&typeId, "RefFBModuleStatisticsGroup");
 
-    daqFunctionBlock* statistics = NULL;
-    daqDevice_addFunctionBlock(rootDevice, &statistics, typeId, NULL);
+    daqFunctionBlock* statisticsGroup = NULL;
+    daqDevice_addFunctionBlock(rootDevice, &statisticsGroup, typeId, NULL);
 
     daqReleaseRef(typeId);
+
+    daqString_createString(&typeId, "RefFBModuleStatisticsInstance");
+
+    daqFunctionBlock* statistics = NULL;
+    daqFunctionBlock_addFunctionBlock(statisticsGroup, &statistics, typeId, NULL);
+
+    daqReleaseRef(typeId);
+    daqReleaseRef(statisticsGroup);
 
     // Connecting the signal to Statistics function block
     daqList* statisticsInputPorts = NULL;
