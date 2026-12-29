@@ -52,7 +52,8 @@ protected:
 
 TEST_F(StructDecoderTest, ConnectAndReadStruct)
 {
-    const auto ctx = NullContext();
+    const auto logger = Logger();
+    const auto ctx = Context(Scheduler(logger), logger, TypeManager(), nullptr, nullptr);
 
     const auto module = createModule(ctx);
 
@@ -60,7 +61,7 @@ TEST_F(StructDecoderTest, ConnectAndReadStruct)
     ASSERT_TRUE(fb.assigned());
 
     const auto statusContainer = fb.getStatusContainer();
-    ASSERT_EQ(statusContainer.getStatus("InputStatus").getValue(), "Disconnected");
+    ASSERT_EQ(statusContainer.getStatus("ComponentStatus").getValue(), "Warning");
 
     ASSERT_EQ(fb.getSignals().getCount(), 0u);
     ASSERT_EQ(fb.getInputPorts().getCount(), 1u);
@@ -70,6 +71,7 @@ TEST_F(StructDecoderTest, ConnectAndReadStruct)
     prepare(ctx, valueSignal, timeSignal);
 
     fb.getInputPorts()[0].connect(valueSignal);
+    ctx.getScheduler().waitAll();
 
     auto signals = fb.getSignals(search::Any());
     ASSERT_EQ(signals.getCount(), 3u);
@@ -84,7 +86,7 @@ TEST_F(StructDecoderTest, ConnectAndReadStruct)
     ASSERT_EQ(signals[0].getDescriptor(), valueSignal.getDescriptor().getStructFields()[0]);
     ASSERT_EQ(signals[1].getDescriptor(), valueSignal.getDescriptor().getStructFields()[1]);
 
-    ASSERT_EQ(statusContainer.getStatus("InputStatus").getValue(), "Connected");
+    ASSERT_EQ(statusContainer.getStatus("ComponentStatus").getValue(), "Ok");
 
     const auto multiReader = MultiReaderBuilder()
         .setReadTimeoutType(ReadTimeoutType::All)
@@ -135,7 +137,8 @@ TEST_F(StructDecoderTest, ConnectAndReadStruct)
 
 TEST_F(StructDecoderTest, ConnectAndDisconnect)
 {
-    const auto ctx = NullContext();
+    const auto logger = Logger();
+    const auto ctx = Context(Scheduler(logger), logger, TypeManager(), nullptr, nullptr);
 
     const auto module = createModule(ctx);
 
@@ -143,7 +146,7 @@ TEST_F(StructDecoderTest, ConnectAndDisconnect)
     ASSERT_TRUE(fb.assigned());
 
     const auto statusContainer = fb.getStatusContainer();
-    ASSERT_EQ(statusContainer.getStatus("InputStatus").getValue(), "Disconnected");
+    ASSERT_EQ(statusContainer.getStatus("ComponentStatus").getValue(), "Warning");
 
     ASSERT_EQ(fb.getSignals().getCount(), 0u);
     ASSERT_EQ(fb.getInputPorts().getCount(), 1u);
@@ -153,19 +156,24 @@ TEST_F(StructDecoderTest, ConnectAndDisconnect)
     prepare(ctx, valueSignal, timeSignal);
 
     fb.getInputPorts()[0].connect(valueSignal);
+    ctx.getScheduler().waitAll();
 
     auto signals = fb.getSignals(search::Any());
     ASSERT_EQ(signals.getCount(), 3u);
 
     fb.getInputPorts()[0].disconnect();
+    ctx.getScheduler().waitAll();
+    ASSERT_EQ(statusContainer.getStatus("ComponentStatus").getValue(), "Warning");
 
+    // What reads the fields stays connected until the input has other ones
     signals = fb.getSignals(search::Any());
-    ASSERT_EQ(signals.getCount(), 0u);
+    ASSERT_EQ(signals.getCount(), 3u);
 }
 
 TEST_F(StructDecoderTest, ConnectScalar)
 {
-    const auto ctx = NullContext();
+    const auto logger = Logger();
+    const auto ctx = Context(Scheduler(logger), logger, TypeManager(), nullptr, nullptr);
 
     const auto module = createModule(ctx);
 
@@ -173,7 +181,7 @@ TEST_F(StructDecoderTest, ConnectScalar)
     ASSERT_TRUE(fb.assigned());
 
     const auto statusContainer = fb.getStatusContainer();
-    ASSERT_EQ(statusContainer.getStatus("InputStatus").getValue(), "Disconnected");
+    ASSERT_EQ(statusContainer.getStatus("ComponentStatus").getValue(), "Warning");
 
     ASSERT_EQ(fb.getSignals().getCount(), 0u);
     ASSERT_EQ(fb.getInputPorts().getCount(), 1u);
@@ -195,9 +203,11 @@ TEST_F(StructDecoderTest, ConnectScalar)
     valueSignal.setDomainSignal(timeSignal);
 
     fb.getInputPorts()[0].connect(valueSignal);
+    ctx.getScheduler().waitAll();
 
     const auto signals = fb.getSignals(search::Any());
     ASSERT_EQ(signals.getCount(), 0u);
 
-    ASSERT_EQ(statusContainer.getStatus("InputStatus").getValue(), "Invalid");
+    ASSERT_EQ(statusContainer.getStatus("ComponentStatus").getValue(), "Error");
+    ASSERT_EQ(statusContainer.getStatusMessage("ComponentStatus"), "Input: the samples must be structs");
 }

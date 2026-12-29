@@ -70,8 +70,8 @@ DictPtr<IString, IFunctionBlockType> RefFBModule::onGetAvailableFunctionBlockTyp
     const auto typeStructDecoder = StructDecoder::StructDecoderFbImpl::CreateType(moduleInfo);
     types.set(typeStructDecoder.getId(), typeStructDecoder);
 
-    const auto timeScaler = TimeDelay::TimeDelayFbImpl::CreateType();
-    types.set(timeScaler.getId(), timeScaler);
+    const auto typeTimeDelay = TimeDelay::TimeDelayFbImpl::CreateParentType(moduleInfo);
+    types.set(typeTimeDelay.getId(), typeTimeDelay);
 
     return types;
 }
@@ -130,12 +130,12 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
     }
     if (id == StructDecoder::StructDecoderFbImpl::CreateType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, StructDecoder::StructDecoderFbImpl>(moduleInfo, context, parent, localId);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, StructDecoder::StructDecoderFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
-    if (id == TimeDelay::TimeDelayFbImpl::CreateType().getId())
+    if (id == TimeDelay::TimeDelayFbImpl::CreateParentType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, TimeDelay::TimeDelayFbImpl>(context, parent, localId, config);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, TimeDelay::TimeDelayGroupFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
 

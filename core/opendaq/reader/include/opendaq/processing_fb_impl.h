@@ -73,6 +73,9 @@ public:
     // The sample of its window that gives an output sample its time: 0 the first (default), size - 1 the newest
     void setOutputTime(SizeT sample) { timeSample = sample; }
 
+    // Added to the times of the outputs that are not free, in ticks of the domain
+    void shiftOutputTime(Int ticks) { timeShift = ticks; }
+
     // Starts the first window at the first sample. By default it waits until the output times are multiples of the hop, up
     // to one hop. Without the wait, a block that reads outputs started at different times usually can't align them
     void startAtOnce() { atOnce = true; }
@@ -91,6 +94,7 @@ private:
     SizeT window = 1;
     SizeT hop = 1;
     SizeT timeSample = 0;
+    Int timeShift = 0;
     bool atOnce = false;
     SizeT buffer = 0;  // 0: chosen by the base
     bool ownBuffers = false;
@@ -429,7 +433,7 @@ private:
 
         DataPacketPtr domainPacket;
         if (const auto& domain = this->sharedDomainOutput(); domain.assigned())
-            domainPacket = DataPacket(domain.getDescriptor(), rows, carriedTick + static_cast<Int>(timeSample) * inputDelta);
+            domainPacket = DataPacket(domain.getDescriptor(), rows, carriedTick + static_cast<Int>(timeSample) * inputDelta + timeShift);
         std::vector<DataPacketPtr> packets(this->outputCount());
         for (SizeT i = 0; i < packets.size(); ++i)
         {
@@ -536,6 +540,7 @@ private:
         window = setup.window;
         hop = setup.hop;
         timeSample = setup.timeSample;
+        timeShift = setup.timeShift;
         atOnce = setup.atOnce;
         ownBuffers = setup.ownBuffers;
         accepted = std::move(nowAccepted);
@@ -630,6 +635,7 @@ private:
     SizeT window = 1;
     SizeT hop = 1;
     SizeT timeSample = 0;  // the sample of a window that gives its output the time
+    Int timeShift = 0;
     bool atOnce = false;
     SizeT capacity = 1;  // samples each slot's buffer holds
     bool ownBuffers = false;

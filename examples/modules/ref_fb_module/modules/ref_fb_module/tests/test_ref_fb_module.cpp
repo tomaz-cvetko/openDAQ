@@ -193,8 +193,8 @@ TEST_F(RefFbModuleTest, GetAvailableComponentTypes)
     ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleSumReader"));
     ASSERT_EQ("RefFBModuleSumReader", functionBlockTypes.get("RefFBModuleSumReader").getId());
 
-    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleTimeDelay"));
-    ASSERT_EQ("RefFBModuleTimeDelay", functionBlockTypes.get("RefFBModuleTimeDelay").getId());
+    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleTimeDelayGroup"));
+    ASSERT_EQ("RefFBModuleTimeDelayInstance", functionBlockTypes.get("RefFBModuleTimeDelayGroup").getCommonSettingsTypeId());
 
     // Check module info for module
     ModuleInfoPtr moduleInfo;
