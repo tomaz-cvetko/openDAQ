@@ -18,14 +18,15 @@
 #include <opendaq/processing_fb_settings.h>
 #include <opendaq/search_filter_factory.h>
 
+#include <atomic>
 #include <string>
 
 BEGIN_NAMESPACE_OPENDAQ
 
 // Experimental: the API may change between releases
 //
-// Holds the settings of every nested `Child` and pushes them down; reads no signal itself. `Child` is a ProcessingFb with
-// `CreateType(moduleInfo)` and `CreateParentType(moduleInfo)`
+// Holds the common settings of every nested `Child` and pushes them down; reads no signal itself. Its status warns while a
+// nested block is in error. `Child` is a ProcessingFb with `CreateType(moduleInfo)` and `CreateParentType(moduleInfo)`
 template <typename Child>
 class CommonSettingsFb final : public FunctionBlockImpl<IFunctionBlock>
 {
@@ -53,7 +54,15 @@ private:
         auto lock = this->getRecursiveConfigLock2();
         const FunctionBlockPtr fb =
             createWithImplementation<IFunctionBlock, Child>(FbArgs{moduleInfo, this->context, this->functionBlocks, nextLocalId(config), true});
-        static_cast<Child*>(fb.getObject())->applyCommonSettings(settings);
+        auto* child = static_cast<Child*>(fb.getObject());
+        child->setOnErrorChanged(
+            [this, thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>()](bool inError)
+            {
+                const auto thisFb = thisWeakRef.getRef();
+                if (thisFb.assigned())
+                    updateStatus(inError);
+            });
+        child->applyCommonSettings(settings);
         this->addNestedFunctionBlock(fb);
         return fb;
     }
@@ -64,6 +73,22 @@ private:
         // Any(): the default filter skips invisible instances, which would keep the old settings
         for (const FunctionBlockPtr fb : this->functionBlocks.getItems(search::Any()))
             static_cast<Child*>(fb.getObject())->applyCommonSettings(settings);
+    }
+
+    // Runs under a nested block's lock, so it must not take the group's. Two blocks can change at once: whoever sets the
+    // status last has seen the final count
+    void updateStatus(bool inError)
+    {
+        blocksInError += inError ? 1 : -1;
+        int count = 0;
+        do
+        {
+            count = blocksInError;
+            if (count == 0)
+                this->setComponentStatusWithMessage(ComponentStatus::Ok, "");
+            else
+                this->setComponentStatusWithMessage(ComponentStatus::Warning, fmt::format("Nested function blocks in error: {}", count));
+        } while (count != blocksInError);
     }
 
     // Loading a configuration passes the saved ID as LocalId; ignoring it breaks the saved connections
@@ -78,7 +103,8 @@ private:
 
     ModuleInfoPtr moduleInfo;
     FunctionBlockTypePtr childType;
-    typename Child::Settings settings;
+    typename Child::Settings settings{};
+    std::atomic<int> blocksInError{0};
 };
 
 END_NAMESPACE_OPENDAQ

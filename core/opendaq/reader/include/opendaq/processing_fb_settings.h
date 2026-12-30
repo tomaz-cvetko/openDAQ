@@ -62,11 +62,14 @@ class SettingsBinder
 {
 public:
     SettingsBinder(const PropertyObjectPtr& object, std::function<void()> changed)
-        : object(object)
+        : target(object)
         , changed(std::make_shared<std::function<void()>>(std::move(changed)))
     {
         object.getOnEndUpdate() += [changed = this->changed](PropertyObjectPtr&, EndUpdateEventArgsPtr&) { (*changed)(); };
     }
+
+    // The block or group the properties are added to, for properties, handlers and rules without a member
+    const PropertyObjectPtr& object() const { return target; }
 
     // Numbers, booleans, strings and enums. An enum takes a selection's index or an enumeration's integer value
     template <typename T>
@@ -79,9 +82,9 @@ public:
     template <typename T, typename Parse>
     void operator()(T& member, const PropertyPtr& property, Parse parse) const
     {
-        object.addProperty(property);
-        member = parse(object.getPropertyValue(property.getName()));
-        object.getOnPropertyValueWrite(property.getName()) +=
+        target.addProperty(property);
+        member = parse(target.getPropertyValue(property.getName()));
+        target.getOnPropertyValueWrite(property.getName()) +=
             [&member, parse = std::make_shared<Parse>(std::move(parse)), changed = changed](PropertyObjectPtr&,
                                                                                             PropertyValueEventArgsPtr& args)
         {
@@ -107,7 +110,7 @@ private:
             return value;
     }
 
-    const PropertyObjectPtr& object;
+    const PropertyObjectPtr& target;
     std::shared_ptr<std::function<void()>> changed;  // shared, as an event handler holds at most 64 bytes
 };
 

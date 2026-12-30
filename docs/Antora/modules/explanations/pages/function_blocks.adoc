@@ -151,7 +151,9 @@ blocks. For example, a power calculation Function Block could contain a standard
 power FB can hide many of its properties like cutoff frequency.
 
 A parent can also hold the settings that its nested Function Blocks have in common. The reference Scaling and FFT
-Function Blocks work this way: the parent has the properties, and each nested Function Block processes one Signal.
+Function Blocks work this way: the parent has the common properties, and each nested Function Block processes one Signal.
+A nested Function Block can also have properties of its own, such as `OutputName` of Scaling. The parent's status is a
+warning while any of its nested Function Blocks is in error.
 
 [tabs]
 ====

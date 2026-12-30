@@ -96,12 +96,23 @@ TEST_F(ScalingTest, OutputDescriptor)
     group.setPropertyValue("UseCustomOutputRange", true);
     group.setPropertyValue("OutputLowValue", -40.0);
     group.setPropertyValue("OutputHighValue", 40.0);
-    group.setPropertyValue("OutputName", "force");
+    fb.setPropertyValue("OutputName", "force");
     group.setPropertyValue("OutputUnit", "N");
     output = fb.getSignals()[0].getDescriptor();
     EXPECT_EQ(output.getName(), "force");
     EXPECT_EQ(output.getUnit(), Unit("N"));
     EXPECT_EQ(output.getValueRange(), Range(-40, 40));
+}
+
+TEST_F(ScalingTest, EachInstanceHasItsOwnOutputName)
+{
+    const auto named = addConnected();
+    const auto other = addConnected();
+    named.setPropertyValue("OutputName", "force");
+    group.setPropertyValue("Scale", 2.0);
+    EXPECT_EQ(named.getSignals()[0].getDescriptor().getName(), "force");
+    EXPECT_EQ(other.getSignals()[0].getDescriptor().getName(), "x/Scaled");
+    EXPECT_FALSE(group.hasProperty("OutputName"));
 }
 
 TEST_F(ScalingTest, CustomRangeUpsideDownIsAnErrorUntilFixed)

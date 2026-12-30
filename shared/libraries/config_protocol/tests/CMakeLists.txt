@@ -21,6 +21,7 @@ set(TEST_SOURCES
     test_gateway_devices.cpp
     test_synchronization.cpp
     test_property_object.cpp
+    test_processing_fb_remote.cpp
 )
 
 if (OPENDAQ_ENABLE_ACCESS_CONTROL)

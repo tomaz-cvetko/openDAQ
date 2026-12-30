@@ -24,6 +24,7 @@
 #include <opendaq/search_filter_factory.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -93,7 +94,7 @@ public:
     void warn(const std::string& text) { warnings.push_back(text); }
 
 private:
-    template <typename, typename...>
+    template <typename, typename, typename...>
     friend class ProcessingFb;
 
     std::vector<Input> inputList;
@@ -149,7 +150,7 @@ public:
     void clearWarning() const { warning = std::string(); }
 
 private:
-    template <typename, typename...>
+    template <typename, typename, typename...>
     friend class ProcessingFb;
 
     SizeT rows = 0;
@@ -169,7 +170,10 @@ private:
 // Reads the inputs, runs `process` on whole windows and sends the outputs. The type's input policy decides the ports:
 // OneAlwaysEmpty takes one id, the prefix of its ports; any other policy takes the ids of the fixed ports.
 // Without `reading` every input must be a scalar number, read as Float64
-template <typename TSettings = NoFbSettings, typename... Interfaces>
+//
+// `settings` are common to the blocks of a CommonSettingsFb, which then holds their properties; `own` are always declared on
+// the block itself. Properties without a member are added in `declare` or the constructor
+template <typename TSettings = NoFbSettings, typename TOwnSettings = NoFbSettings, typename... Interfaces>
 class ProcessingFb : public FunctionBlockImpl<IFunctionBlock, Interfaces...>
 {
 public:
@@ -179,8 +183,11 @@ public:
     {
         auto lock = this->getRecursiveConfigLock2();
         settings = common;
-        reconfigure();
+        settingsApplied();
     }
+
+    // For CommonSettingsFb: called with true when the block goes into error, with false when it leaves it or is removed
+    void setOnErrorChanged(std::function<void(bool)> callback) { onErrorChanged = std::move(callback); }
 
 protected:
     using Impl = FunctionBlockImpl<IFunctionBlock, Interfaces...>;
@@ -192,11 +199,14 @@ protected:
                  const FbReading& reading = {})
         : Impl(type, args.context, args.parent, args.localId)
         , dynamicInputs(type.getInputPolicy() == FunctionBlockInputPolicy::OneAlwaysEmpty)
-        , params(createParams(dynamicInputs, inputIds.size(), reading))
+        , reading(std::make_shared<const FbReading>(reading))
+        , params(createParams(dynamicInputs, inputIds.size(), this->reading))
     {
         this->initComponentStatus();
+        const SettingsBinder bind(this->objPtr, [this] { onSettingsChanged(); });
         if (!args.commonSettings)
-            settings.declare(SettingsBinder(this->objPtr, [this] { onSettingsChanged(); }));
+            settings.declare(bind);
+        own.declare(bind);
         createOutputs(outputIds);
 
         auto inputs = List<IComponent>();
@@ -225,7 +235,21 @@ protected:
         throw std::logic_error("A block that uses its own buffers must override provideBuffers");
     }
 
-    Settings settings;
+    // Runs after `settings` or `own` changed, before configure and also while no input is read. For properties that depend on
+    // the settings. The constructor does not call it
+    virtual void settingsChanged()
+    {
+    }
+
+    // Writes a read-only property. Only from the functions the base calls: they hold the block's lock, which
+    // setProtectedPropertyValue would wait for
+    void setReadOnlyValue(const StringPtr& name, const BaseObjectPtr& value)
+    {
+        checkErrorInfo(this->objPtr.template asPtr<IPropertyObjectInternal>(true)->setProtectedPropertyValueNoLock(name, value));
+    }
+
+    Settings settings{};
+    TOwnSettings own{};
 
     void onConnected(const InputPortPtr& port) override
     {
@@ -239,6 +263,7 @@ protected:
     void removed() override
     {
         reader.release();
+        setFailing(false);
         Impl::removed();
     }
 
@@ -256,22 +281,23 @@ private:
 
     static constexpr SizeT defaultReadBytes = 65536 * sizeof(double);
 
-    static MultiReader2ParamsPtr createParams(bool dynamicInputs, SizeT inputCount, const FbReading& reading)
+    static MultiReader2ParamsPtr createParams(bool dynamicInputs, SizeT inputCount, const std::shared_ptr<const FbReading>& reading)
     {
         const auto params = MultiReader2Params();
-        params.setValueReadType(reading.type);
+        params.setValueReadType(reading->type);
         params.setErrorPolicy(dynamicInputs ? MultiReader2ErrorPolicy::Exclude : MultiReader2ErrorPolicy::Invalidate);
         params.setAcceptsDescriptor(Function(
-            [reading = std::make_shared<const FbReading>(reading)](const ComponentPtr&, const DataDescriptorPtr& value, const DataDescriptorPtr&)
-                -> bool { return readable(value, *reading) && (!reading->accepts || reading->accepts(value)); }));
+            [reading](const ComponentPtr&, const DataDescriptorPtr& value, const DataDescriptorPtr&) -> bool
+            { return whyRefused(value, *reading).empty(); }));
         // A single input never waits for another, so a source faster than its clock (a file replay) must not lose data
         if (!dynamicInputs && inputCount == 1)
             params.setAdditionalOptions(Dict<IString, IBaseObject>({{"CriticalLimitSeconds", 0}}));
         return params;
     }
 
-    static bool readable(const DataDescriptorPtr& descriptor, const FbReading& reading)
+    static std::string whyRefused(const DataDescriptorPtr& descriptor, const FbReading& reading)
     {
+        const auto unsupported = [&] { return convertSampleTypeToString(descriptor.getSampleType()) + " samples are not supported"; };
         switch (descriptor.getSampleType())
         {
             case SampleType::Float32:
@@ -290,13 +316,15 @@ private:
             case SampleType::RangeInt64:
             case SampleType::Struct:
                 if (reading.type != SampleType::Undefined)
-                    return false;
+                    return unsupported();
                 break;
             default:
-                return false;
+                return unsupported();
         }
         const auto dimensions = descriptor.getDimensions();
-        return reading.arrays || !dimensions.assigned() || dimensions.getCount() == 0;
+        if (!reading.arrays && dimensions.assigned() && dimensions.getCount() != 0)
+            return "arrays are not supported";
+        return reading.accepts && !reading.accepts(descriptor) ? "the block does not accept this signal" : "";
     }
 
     static SizeT elementCount(const DataDescriptorPtr& descriptor)
@@ -338,6 +366,19 @@ private:
     void onSettingsChanged()
     {
         auto lock = this->getRecursiveConfigLock2();
+        settingsApplied();
+    }
+
+    void settingsApplied()
+    {
+        try
+        {
+            settingsChanged();
+        }
+        catch (const std::exception& e)
+        {
+            return fail(e.what());
+        }
         reconfigure();
     }
 
@@ -358,7 +399,12 @@ private:
             if (status.getHasChanges())
                 handle(status);
             else if (count == 0)
+            {
+                // Another refused signal is no change to the reader, but the reason can differ
+                if (lastStatus.getStatus() == ComponentStatus::Error)
+                    report();
                 return;
+            }
         }
     }
 
@@ -650,15 +696,46 @@ private:
         restartWindows();
         for (const auto& output : outputs)
             setDescriptor(output, nullptr);
-        this->setComponentStatusWithMessage(ComponentStatus::Error, message);
+        setStatus(ComponentStatus::Error, message);
+    }
+
+    void setStatus(ComponentStatus level, const std::string& message)
+    {
+        this->setComponentStatusWithMessage(level, message);
+        setFailing(level == ComponentStatus::Error);
+    }
+
+    void setFailing(bool value)
+    {
+        if (failing.exchange(value) != value && onErrorChanged)
+            onErrorChanged(value);
+    }
+
+    // The reader only knows that an input was refused; this puts the reason in its place
+    std::string readerMessage() const
+    {
+        std::string message = lastStatus.getStatusMessage();
+        for (const auto& slot : slots)
+        {
+            const auto signal = slot.input.port.getSignal();
+            const auto descriptor = signal.assigned() ? signal.getDescriptor() : nullptr;
+            const auto id = slot.input.port.getLocalId().toStdString();
+            const auto refused = id + ": value descriptor rejected by the owner";
+            const auto at = message.find(refused);
+            if (at == std::string::npos || !descriptor.assigned())
+                continue;
+            if (const auto reason = whyRefused(descriptor, *reading); !reason.empty())
+                message.replace(at, refused.size(), id + ": " + reason);
+        }
+        return message;
     }
 
     void report()
     {
         if (slots.empty())
-            return this->setComponentStatusWithMessage(ComponentStatus::Warning, "No signals connected!");
+            return setStatus(ComponentStatus::Warning, "No signals connected!");
         auto level = lastStatus.getStatus();
-        std::string message = lastStatus.getStatusMessage();
+        std::string message = readerMessage();
         if (level == ComponentStatus::Error)
         {
             const auto inputs = lastStatus.getInputs();
@@ -676,7 +753,7 @@ private:
             level = ComponentStatus::Warning;
             message += (message.empty() ? "" : "; ") + warning;
         }
-        this->setComponentStatusWithMessage(level, message);
+        setStatus(level, message);
     }
 
     // ---- ports of OneAlwaysEmpty
@@ -711,6 +788,7 @@ private:
     }
 
     const bool dynamicInputs;
+    const std::shared_ptr<const FbReading> reading;
     MultiReader2ParamsPtr params;
     MultiReader2Ptr reader;
     MultiReader2StatusPtr lastStatus;
@@ -739,6 +817,8 @@ private:
 
     std::vector<std::string> setupWarnings;  // what configure rejected or warned about
     std::string processWarning;
+    std::atomic<bool> failing{false};
+    std::function<void(bool)> onErrorChanged;
 
     InputPortConfigPtr freePort;
     std::string portPrefix;

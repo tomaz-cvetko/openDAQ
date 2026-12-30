@@ -5507,13 +5507,14 @@ TEST_F(NativeDeviceModulesTest, CommonSettingsFBOverRemote)
     const auto scaling = group.addFunctionBlock("RefFBModuleScalingInstance");
     ASSERT_FALSE(scaling.hasProperty("Scale"));
     scaling.getInputPorts()[0].connect(dev.getChannels(search::Recursive(search::Any()))[0].getSignals()[0]);
-    group.setPropertyValue("OutputName", "remote");
+    group.setPropertyValue("OutputUnit", "kN");
+    scaling.setPropertyValue("OutputName", "remote");
 
     const auto serverScaling = server.getFunctionBlocks()[1].getFunctionBlocks()[0];
     const auto named = [](const FunctionBlockPtr& fb)
     {
         const DataDescriptorPtr descriptor = fb.getSignals()[0].getDescriptor();
-        return descriptor.assigned() && descriptor.getName() == "remote";
+        return descriptor.assigned() && descriptor.getName() == "remote" && descriptor.getUnit().getSymbol() == "kN";
     };
     for (int i = 0; i < 500 && !(named(serverScaling) && named(scaling)); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));

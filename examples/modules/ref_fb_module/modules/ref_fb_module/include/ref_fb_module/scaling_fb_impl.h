@@ -33,13 +33,19 @@ struct ScalingSettings
     bool useCustomOutputRange;
     double outputHighValue;
     double outputLowValue;
-    std::string outputName;
     std::string outputUnit;
 
     void declare(const SettingsBinder& bind);
 };
 
-class ScalingFbImpl final : public ProcessingFb<ScalingSettings>
+struct ScalingOwnSettings
+{
+    std::string outputName;
+
+    void declare(const SettingsBinder& bind);
+};
+
+class ScalingFbImpl final : public ProcessingFb<ScalingSettings, ScalingOwnSettings>
 {
 public:
     explicit ScalingFbImpl(const FbArgs& args);

@@ -479,7 +479,7 @@ TEST_F(RefModulesTest, DISABLED_RunDeviceScalingRenderer)
     scalingGroup.setPropertyValue("UseCustomOutputRange", True);
     scalingGroup.setPropertyValue("OutputHighValue", 40.0);
     scalingGroup.setPropertyValue("OutputLowValue", -40.0);
-    scalingGroup.setPropertyValue("OutputName", "Scaled signal");
+    scalingFb.setPropertyValue("OutputName", "Scaled signal");
     scalingGroup.setPropertyValue("OutputUnit", "kV");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(5000));
@@ -1125,7 +1125,7 @@ TEST_F(RefModulesTest, ScalingFbStatuses)
     logger.flush();
     ASSERT_TRUE(privateSink.waitForMessage(100));
     ASSERT_EQ(privateSink.getLastMessage(),
-              "Component RefFBModuleScalingInstance_1 status changed to Error with message: " + message);
+              "Component RefFBModuleScalingGroup_1 status changed to Warning with message: Nested function blocks in error: 1");
 }
 
 TEST_F(RefModulesTest, DISABLED_RunDeviceScalingPerformanceTest)

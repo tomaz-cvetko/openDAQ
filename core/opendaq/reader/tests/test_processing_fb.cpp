@@ -576,6 +576,85 @@ private:
     }
 };
 
+struct ModeSettings
+{
+    enum Mode
+    {
+        Rms,
+        Peak
+    } mode;
+    double limit;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(mode, SelectionProperty("Mode", List<IString>("Rms", "Peak"), 0));
+        bind(limit, FloatPropertyBuilder("Limit", 5.0).setVisible(EvalValue("$Mode == 1")).build());
+    }
+};
+
+struct ModeOwnSettings
+{
+    std::string name;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(name, StringProperty("Name", "out"));
+        bind.object().addProperty(IntPropertyBuilder("Mode", 0).setVisible(False).setReadOnly(True).build());
+        bind.object().addProperty(FloatPropertyBuilder("RmsValue", 0.0).setReadOnly(True).setVisible(EvalValue("$Mode == 0")).build());
+        bind.object().addProperty(FloatPropertyBuilder("PeakValue", 0.0).setReadOnly(True).setVisible(EvalValue("$Mode == 1")).build());
+    }
+};
+
+// The group's mode decides which result an instance shows
+class ModeFb final : public ProcessingFb<ModeSettings, ModeOwnSettings>
+{
+public:
+    explicit ModeFb(const FbArgs& args)
+        : ProcessingFb(CreateType(args.moduleInfo), args, {"Input"}, {"Output"})
+    {
+    }
+
+    static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo)
+    {
+        return makeFbType("TestModeInstance", "Mode", "", FunctionBlockInputPolicy::Fixed, moduleInfo);
+    }
+
+    static FunctionBlockTypePtr CreateParentType(const ModuleInfoPtr& moduleInfo)
+    {
+        return makeFbType("TestMode", "Mode group", "", FunctionBlockInputPolicy::Fixed, moduleInfo, "TestModeInstance");
+    }
+
+private:
+    void settingsChanged() override
+    {
+        if (own.name.empty())
+            throw std::runtime_error("no name");
+        setReadOnlyValue("Mode", static_cast<Int>(settings.mode));
+    }
+
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, DataDescriptorBuilderCopy(setup.inputs()[0].descriptor).setName(own.name).build());
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        double result = 0;
+        for (SizeT i = 0; i < samples.count(); ++i)
+        {
+            const double in = samples.input()[i];
+            samples.output()[i] = in;
+            result = settings.mode == ModeSettings::Peak ? std::max(result, std::abs(in)) : result + in * in;
+        }
+        if (settings.mode == ModeSettings::Peak)
+            setReadOnlyValue("PeakValue", result);
+        else
+            setReadOnlyValue("RmsValue", std::sqrt(result / static_cast<double>(samples.count())));
+    }
+};
+
+using ModeParentFb = CommonSettingsFb<ModeFb>;
+
 struct Source
 {
     SignalConfigPtr value;
@@ -659,6 +738,14 @@ protected:
         return DataDescriptorBuilder().setSampleType(type).setName("x").setUnit(Unit("V")).setValueRange(daq::Range(-1, 2));
     }
 
+    static std::vector<std::string> visible(const FunctionBlockPtr& fb)
+    {
+        std::vector<std::string> names;
+        for (const auto& property : fb.getVisibleProperties())
+            names.push_back(property.getName());
+        return names;
+    }
+
     static std::string status(const FunctionBlockPtr& fb) { return fb.getStatusContainer().getStatus("ComponentStatus").getValue(); }
     static std::string message(const FunctionBlockPtr& fb) { return fb.getStatusContainer().getStatusMessage("ComponentStatus"); }
 
@@ -668,6 +755,7 @@ protected:
 
 using V = std::vector<double>;
 using Ticks = std::vector<Int>;
+using Names = std::vector<std::string>;
 
 TEST_F(ProcessingFbTest, ScalingInstancesFollowTheirParent)
 {
@@ -756,6 +844,7 @@ TEST_F(ProcessingFbTest, ScalingRejectsArraysAndRecovers)
     fb.getInputPorts()[0].connect(source.value);
     wait();
     EXPECT_EQ(status(fb), "Error");
+    EXPECT_EQ(message(fb), "Input: arrays are not supported");
     source.value.setDescriptor(number().build());
     wait();
     EXPECT_EQ(status(fb), "Ok");
@@ -1429,6 +1518,177 @@ TEST_F(ProcessingFbTest, AProcessWarningEndsWithConfigureAndAnErrorReplacesIt)
     wait();
     EXPECT_EQ(status(fb), "Error");
     EXPECT_EQ(message(fb), "negative");
+}
+
+TEST_F(ProcessingFbTest, TheGroupsModeDecidesWhatAnInstanceShows)
+{
+    const auto group = create<ModeParentFb>();
+    const auto fb = group.addFunctionBlock("TestModeInstance");
+    EXPECT_EQ(visible(group), Names{"Mode"});
+    EXPECT_EQ(visible(fb), (Names{"Name", "RmsValue"}));
+    group.setPropertyValue("Mode", 1);  // no input is connected
+    EXPECT_EQ(visible(group), (Names{"Mode", "Limit"}));
+    EXPECT_EQ(visible(fb), (Names{"Name", "PeakValue"}));
+    EXPECT_EQ(visible(group.addFunctionBlock("TestModeInstance")), (Names{"Name", "PeakValue"}));
+
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    source.send<double>(0, {1, -7, 2});
+    wait();
+    EXPECT_EQ(fb.getPropertyValue("PeakValue"), 7.0);
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    EXPECT_THROW(fb.setPropertyValue("PeakValue", 1.0), AccessDeniedException);
+}
+
+TEST_F(ProcessingFbTest, OwnSettingsStayWhenTheCommonOnesChange)
+{
+    const auto group = create<ModeParentFb>();
+    const auto a = group.addFunctionBlock("TestModeInstance");
+    const auto b = group.addFunctionBlock("TestModeInstance");
+    Source source(context, "s", number().build());
+    a.getInputPorts()[0].connect(source.value);
+    b.getInputPorts()[0].connect(source.value);
+    wait();
+    a.setPropertyValue("Name", "mine");
+    EXPECT_EQ(a.getSignals()[0].getDescriptor().getName(), "mine");
+    group.setPropertyValue("Mode", 1);
+    EXPECT_EQ(a.getSignals()[0].getDescriptor().getName(), "mine");
+    EXPECT_EQ(b.getSignals()[0].getDescriptor().getName(), "out");
+    EXPECT_FALSE(group.hasProperty("Name"));
+    a.clearPropertyValue("Name");
+    EXPECT_EQ(a.getSignals()[0].getDescriptor().getName(), "out");
+}
+
+TEST_F(ProcessingFbTest, ABlockWithoutAGroupHasBothKindsOfSettings)
+{
+    struct BothFb final : ProcessingFb<ScaleSettings, LimitSettings>
+    {
+        explicit BothFb(const FbArgs& args)
+            : ProcessingFb(makeFbType("Both", "Both", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Output"})
+        {
+        }
+        void settingsChanged() override { ++changes; }
+        void configure(FbSetup& setup) override { setup.setOutput(0, float64()); }
+        void process(const FbSamples&) override {}
+        int changes = 0;
+    };
+    const auto both = create<BothFb>();
+    EXPECT_EQ(visible(both), (Names{"Scale", "Offset", "Limit"}));
+    both.beginUpdate();
+    both.setPropertyValue("Scale", 2.0);
+    both.setPropertyValue("Limit", 1.0);
+    both.endUpdate();
+    EXPECT_EQ(static_cast<BothFb*>(both.getObject())->changes, 1);
+}
+
+TEST_F(ProcessingFbTest, SavedOwnSettingsAndRulesAreRestored)
+{
+    const auto saved = create<ModeParentFb>();
+    saved.addFunctionBlock("TestModeInstance");
+    saved.addFunctionBlock("TestModeInstance").setPropertyValue("Name", "mine");
+    saved.setPropertyValue("Mode", 1);
+    const auto serializer = JsonSerializer();
+    saved.asPtr<IUpdatable>().serializeForUpdate(serializer);
+
+    const auto loaded = create<ModeParentFb>();
+    JsonDeserializer().update(loaded.asPtr<IUpdatable>(), serializer.getOutput());
+    ASSERT_EQ(loaded.getFunctionBlocks().getCount(), 2u);
+    const auto fb = loaded.getFunctionBlocks()[1];
+    EXPECT_EQ(loaded.getFunctionBlocks()[0].getPropertyValue("Name"), "out");
+    EXPECT_EQ(fb.getPropertyValue("Name"), "mine");
+    EXPECT_EQ(visible(fb), (Names{"Name", "PeakValue"}));
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(fb.getSignals()[0].getDescriptor().getName(), "mine");
+}
+
+TEST_F(ProcessingFbTest, ThrowingSettingsChangedIsAnErrorUntilFixed)
+{
+    const auto group = create<ModeParentFb>();
+    const auto fb = group.addFunctionBlock("TestModeInstance");
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    fb.setPropertyValue("Name", "");
+    EXPECT_EQ(status(fb), "Error");
+    EXPECT_EQ(message(fb), "no name");
+    fb.setPropertyValue("Name", "x");
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+}
+
+TEST_F(ProcessingFbTest, TheGroupWarnsWhileAnInstanceIsInError)
+{
+    const auto group = create<ScaleParentFb>();
+    const auto a = group.addFunctionBlock("TestScaleInstance");
+    const auto b = group.addFunctionBlock("TestScaleInstance");
+    EXPECT_EQ(status(group), "Ok");  // not connected is no error
+    Source good(context, "good", number().build());
+    Source text(context, "text", DataDescriptorBuilder().setSampleType(SampleType::String).build());
+    Source array(context, "array", number().setDimensions(List<IDimension>(Dimension(LinearDimensionRule(1, 0, 4)))).build());
+    a.getInputPorts()[0].connect(text.value);
+    wait();
+    EXPECT_EQ(status(group), "Warning");
+    EXPECT_EQ(message(group), "Nested function blocks in error: 1");
+    b.getInputPorts()[0].connect(array.value);
+    wait();
+    EXPECT_EQ(message(group), "Nested function blocks in error: 2");
+    a.getInputPorts()[0].connect(good.value);
+    wait();
+    EXPECT_EQ(message(group), "Nested function blocks in error: 1");
+    group.removeFunctionBlock(b);
+    EXPECT_EQ(status(group), "Ok") << message(group);
+}
+
+TEST_F(ProcessingFbTest, TheGroupStatusEndsRightWhenInstancesChangeAtOnce)
+{
+    const auto group = create<ScaleParentFb>();
+    std::vector<std::unique_ptr<Source>> sources;
+    for (int i = 0; i < 4; ++i)
+    {
+        sources.push_back(std::make_unique<Source>(context, "s" + std::to_string(i), number().build()));
+        group.addFunctionBlock("TestScaleInstance").getInputPorts()[0].connect(sources.back()->value);
+    }
+    const auto bad = number().setDimensions(List<IDimension>(Dimension(LinearDimensionRule(1, 0, 4)))).build();
+    const auto toggle = [&](int rounds, bool endBad)
+    {
+        std::vector<std::thread> threads;
+        for (auto& source : sources)
+            threads.emplace_back([&, value = source->value]
+            {
+                for (int i = 0; i < rounds; ++i)
+                {
+                    value.setDescriptor(bad);
+                    value.setDescriptor(number().build());
+                }
+                if (endBad)
+                    value.setDescriptor(bad);
+            });
+        for (auto& thread : threads)
+            thread.join();
+        wait();
+    };
+    for (int i = 0; i < 10; ++i)
+    {
+        toggle(5, true);
+        ASSERT_EQ(message(group), "Nested function blocks in error: 4");
+        toggle(5, false);
+        ASSERT_EQ(status(group), "Ok") << message(group);
+    }
+}
+
+TEST_F(ProcessingFbTest, RefusedInputsSayWhy)
+{
+    const auto fb = create<OwnTypeFb>();
+    Source text(context, "text", DataDescriptorBuilder().setSampleType(SampleType::String).build());
+    fb.getInputPorts()[0].connect(text.value);
+    wait();
+    EXPECT_EQ(message(fb), "Input: String samples are not supported");
+    Source small(context, "small", number(SampleType::Int8).build());
+    fb.getInputPorts()[0].connect(small.value);
+    wait();
+    EXPECT_EQ(message(fb), "Input: the block does not accept this signal");
 }
 
 TEST_F(ProcessingFbTest, RemovedWhileDataFlows)

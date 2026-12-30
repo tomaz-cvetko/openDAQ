@@ -17,8 +17,12 @@ void ScalingSettings::declare(const SettingsBinder& bind)
     bind(useCustomOutputRange, BoolProperty("UseCustomOutputRange", False));
     bind(outputHighValue, FloatProperty("OutputHighValue", 10.0, EvalValue("$UseCustomOutputRange")));
     bind(outputLowValue, FloatProperty("OutputLowValue", -10.0, EvalValue("$UseCustomOutputRange")));
-    bind(outputName, StringProperty("OutputName", ""));
     bind(outputUnit, StringProperty("OutputUnit", ""));
+}
+
+void ScalingOwnSettings::declare(const SettingsBinder& bind)
+{
+    bind(outputName, StringProperty("OutputName", ""));
 }
 
 ScalingFbImpl::ScalingFbImpl(const FbArgs& args)
@@ -46,7 +50,7 @@ void ScalingFbImpl::configure(FbSetup& setup)
     const auto input = setup.inputs()[0].descriptor;
     const auto builder = DataDescriptorBuilder()
                              .setSampleType(SampleType::Float64)
-                             .setName(settings.outputName.empty() ? input.getName() + "/Scaled" : String(settings.outputName))
+                             .setName(own.outputName.empty() ? input.getName() + "/Scaled" : String(own.outputName))
                              .setUnit(settings.outputUnit.empty() ? input.getUnit() : Unit(settings.outputUnit));
     if (settings.useCustomOutputRange)
         builder.setValueRange(Range(settings.outputLowValue, settings.outputHighValue));
