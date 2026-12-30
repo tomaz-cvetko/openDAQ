@@ -20,6 +20,7 @@
 #include <opendaq/packet_factory.h>
 #include <opendaq/processing_fb_settings.h>
 #include <opendaq/sample_type_traits.h>
+#include <opendaq/search_filter_factory.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -80,6 +82,38 @@ private:
     std::vector<std::string> warnings;
 };
 
+// With the inputs of a class that adds a way to read. `TInput` has at least a `port` and a `descriptor`
+template <typename TInput>
+class FbInputSetup : public FbOutputSetup
+{
+public:
+    using FbOutputSetup::FbOutputSetup;
+
+    // The `descriptor` of an input that is not read is null
+    const std::vector<TInput>& inputs() const { return inputList; }
+
+    // Leaves one input out. With fixed inputs, which the block needs, it is an error
+    void reject(SizeT slot, const std::string& reason)
+    {
+        inputList.at(slot).descriptor = nullptr;
+        rejected.push_back(fmt::format("{}: {}", inputList[slot].port.getLocalId(), reason));
+    }
+
+    void addInput(const TInput& input) { inputList.push_back(input); }
+
+    bool anyInput() const
+    {
+        return std::any_of(inputList.begin(), inputList.end(), [](const TInput& input) { return input.descriptor.assigned(); });
+    }
+
+private:
+    template <typename, typename, typename...>
+    friend class BaseFb;
+
+    std::vector<TInput> inputList;
+    std::vector<std::string> rejected;
+};
+
 // The time between two configures of a block, for results that are ready later. Can be copied to and used from any thread
 class FbRun
 {
@@ -88,7 +122,7 @@ public:
     bool ended() const { return !state || state->ended; }
 
     // Calls `function` under the block's lock, where it can send; false without the call if the run has ended. Throwing stops
-    // the block as in process. Not from a function the base calls, which holds the lock already
+    // the block as in process. From a function the base calls, which holds the lock already, it runs at once
     bool commit(const std::function<void()>& function) const { return !ended() && state->commit(function); }
 
 private:
@@ -130,8 +164,10 @@ public:
 protected:
     using Impl = FunctionBlockImpl<IFunctionBlock, Interfaces...>;
 
-    BaseFb(const FunctionBlockTypePtr& type, const FbArgs& args)
+    // `notification` is how the ports report packets; None for a reader, which sets its own
+    BaseFb(const FunctionBlockTypePtr& type, const FbArgs& args, PacketReadyNotification notification = PacketReadyNotification::None)
         : Impl(type, args.context, args.parent, args.localId)
+        , notification(notification)
     {
         this->initComponentStatus();
         const SettingsBinder bind(this->objPtr,
@@ -162,7 +198,8 @@ protected:
     // the block until the next call
     virtual bool configureRun() = 0;
 
-    // The ports of setInputs, in its order. The ones left out are removed after the call
+    // The ports of setInputs, in its order, or the connected ones of OneAlwaysEmpty. The ones left out are removed after the
+    // call, so the block can still get a disconnect of a port it no longer knows
     virtual void inputsChanged(const std::vector<InputPortConfigPtr>& /*ports*/)
     {
     }
@@ -175,25 +212,32 @@ protected:
 
     // ---- for the block to call
 
-    // An id that stays keeps its port and its connection. Only from the constructor and settingsChanged
+    // An id that stays keeps its port and its connection. Only from the constructor and settingsChanged. OneAlwaysEmpty takes
+    // one id, the prefix of its ports, once in the constructor; the connections decide the rest
     void setInputs(const std::vector<std::string>& ids)
     {
         if (this->type.getInputPolicy() == FunctionBlockInputPolicy::OneAlwaysEmpty)
-            throw std::logic_error("The connections decide the ports of a block with one always empty port");
+        {
+            if (freePort.assigned())
+                throw std::logic_error("The connections decide the ports of a block with one always empty port");
+            portPrefix = ids.at(0);
+            addFreePort();
+            return inputsChanged(inputs);
+        }
         checkUnique(ids);
         std::vector<InputPortConfigPtr> wanted;
         for (const auto& id : ids)
         {
             const auto existing = findById(inputs, id, [](const InputPortConfigPtr& port) { return port; });
-            wanted.push_back(existing != inputs.end() ? *existing : this->createAndAddInputPort(id, PacketReadyNotification::None));
+            wanted.push_back(existing != inputs.end() ? *existing : this->createAndAddInputPort(id, notification));
         }
         if (wanted == inputs)
             return;
-        const auto before = std::exchange(inputs, std::move(wanted));
-        inputsChanged(inputs);
-        for (const auto& port : before)
-            if (std::find(inputs.begin(), inputs.end(), port) == inputs.end())
-                this->removeInputPort(port);
+        std::vector<InputPortConfigPtr> left;
+        for (const auto& port : inputs)
+            if (std::find(wanted.begin(), wanted.end(), port) == wanted.end())
+                left.push_back(port);
+        replaceInputs(std::move(wanted), left);
     }
 
     // An id that stays keeps its signal and its connections. Only from the constructor and settingsChanged
@@ -217,6 +261,8 @@ protected:
     // For a change the base does not see, such as a login. From outside the functions the base calls
     void reconfigure()
     {
+        if (callbackThread == std::this_thread::get_id())
+            throw std::logic_error("reconfigure was called from a function that the base calls");
         auto lock = this->getRecursiveConfigLock2();
         reconfigureNoLock();
     }
@@ -290,11 +336,76 @@ protected:
 
     // ---- for a class that adds a way to read
 
+    // Held together with the block's lock around every call into the block, so that commit knows its own thread has the lock
+    class CallbackScope
+    {
+    public:
+        explicit CallbackScope(BaseFb& fb)
+            : thread(fb.callbackThread)
+            , before(thread.exchange(std::this_thread::get_id()))
+        {
+        }
+
+        ~CallbackScope() { thread = before; }
+
+        CallbackScope(const CallbackScope&) = delete;
+        CallbackScope& operator=(const CallbackScope&) = delete;
+
+    private:
+        std::atomic<std::thread::id>& thread;
+        const std::thread::id before;
+    };
+
+    void onConnected(const InputPortPtr& port) override
+    {
+        auto lock = this->getRecursiveConfigLock2();
+        if (removedAlready || !freePort.assigned() || port != freePort)
+            return;
+        addFreePort();
+        syncPorts();
+        reconfigureNoLock();
+    }
+
+    // Of OneAlwaysEmpty: takes over the ports connected since the last call and removes the ones whose signal left. The
+    // caller reconfigures
+    void syncPorts()
+    {
+        while (freePort.assigned())
+        {
+            std::vector<InputPortConfigPtr> connected;
+            std::vector<InputPortConfigPtr> left;
+            for (const InputPortConfigPtr port : this->inputPorts.getItems(search::Any()))
+            {
+                if (port == freePort)
+                    continue;
+                (port.getSignal().assigned() ? connected : left).push_back(port);
+            }
+            if (left.empty() && connected == inputs)
+                return;
+            replaceInputs(std::move(connected), left);
+        }
+    }
+
+    bool isFreePort(const InputPortPtr& port) const { return freePort.assigned() && port == freePort; }
+    const InputPortConfigPtr& emptyPort() const { return freePort; }  // null with any other policy than OneAlwaysEmpty
+
+    // A block with fixed inputs needs every one, so a rejected input stops it. Otherwise the block runs on with the others
+    template <typename TInput>
+    void checkRejected(const FbInputSetup<TInput>& setup)
+    {
+        if (setup.rejected.empty())
+            return;
+        if (!freePort.assigned() || !setup.anyInput())
+            throw std::runtime_error(joined(setup.rejected));
+        warnings.insert(warnings.end(), setup.rejected.begin(), setup.rejected.end());
+    }
+
     void reconfigureNoLock()
     {
         endRun();
         if (removedAlready)
             return;
+        const CallbackScope scope(*this);
         warnings.clear();
         runtimeWarning.clear();
         try
@@ -311,6 +422,8 @@ protected:
         {
             return fail(e.what());
         }
+        if (!run.state)  // stopped by a commit in configure
+            return;
         running = true;
         report();
     }
@@ -369,8 +482,6 @@ protected:
         setStatus(level, message);
     }
 
-    void addWarning(const std::string& text) { warnings.push_back(text); }
-
     bool isRunning() const { return running; }
     bool isInError() const { return failing; }
     SizeT outputCount() const { return outputs.size(); }
@@ -405,6 +516,7 @@ private:
 
     void settingsApplied()
     {
+        const CallbackScope scope(*this);
         try
         {
             settingsChanged();
@@ -426,20 +538,28 @@ private:
             const auto thisFb = thisWeakRef.getRef();  // outlives the lock
             if (!thisFb.assigned())
                 return false;
+            if (callbackThread == std::this_thread::get_id())
+                return runCommitted(function, ended);
             auto lock = this->getAcquisitionLock2();
-            const auto state = ended.lock();
-            if (!state || state->ended)
-                return false;
-            try
-            {
-                function();
-            }
-            catch (const std::exception& e)
-            {
-                fail(e.what());
-            }
-            return true;
+            const CallbackScope scope(*this);
+            return runCommitted(function, ended);
         };
+    }
+
+    bool runCommitted(const std::function<void()>& function, const std::weak_ptr<FbRun::State>& ended)
+    {
+        const auto state = ended.lock();
+        if (!state || state->ended)
+            return false;
+        try
+        {
+            function();
+        }
+        catch (const std::exception& e)
+        {
+            fail(e.what());
+        }
+        return true;
     }
 
     void endRun()
@@ -459,6 +579,19 @@ private:
         if (!isFree(index))
             throw std::logic_error(fmt::format("Output {} is sent by the base", outputs[index].signal.getLocalId()));
         return outputs[index];
+    }
+
+    void addFreePort()
+    {
+        freePort = this->createAndAddInputPort(fmt::format("{}_{}", portPrefix, nextPortId++), notification);
+    }
+
+    void replaceInputs(std::vector<InputPortConfigPtr> wanted, const std::vector<InputPortConfigPtr>& left)
+    {
+        inputs = std::move(wanted);
+        inputsChanged(inputs);
+        for (const auto& port : left)
+            this->removeInputPort(port);
     }
 
     static void checkUnique(std::vector<std::string> ids)
@@ -545,7 +678,12 @@ private:
             onErrorChanged(value);
     }
 
-    std::vector<InputPortConfigPtr> inputs;  // of setInputs
+    const PacketReadyNotification notification;
+    std::vector<InputPortConfigPtr> inputs;  // of setInputs, or the connected ones of OneAlwaysEmpty
+    InputPortConfigPtr freePort;             // only with OneAlwaysEmpty
+    std::string portPrefix;
+    int nextPortId = 1;
+
     std::vector<Output> outputs;             // the ones of setOutputs first
     SizeT fixedOutputs = 0;
     std::string sharedDomainId;
@@ -554,6 +692,7 @@ private:
     bool running = false;  // the last configure succeeded
     bool removedAlready = false;
     FbRun run;
+    std::atomic<std::thread::id> callbackThread{};  // the one that runs a function of the block under its lock
 
     std::vector<std::string> warnings;  // from configure
     std::string runtimeWarning;

@@ -39,18 +39,18 @@ struct FbReading
 };
 
 // What the block decides from its inputs' descriptors and its settings
-class FbSetup : public FbOutputSetup
+struct FbInput
+{
+    InputPortConfigPtr port;
+    DataDescriptorPtr descriptor;  // null while the input is not read
+};
+
+class FbSetup : public FbInputSetup<FbInput>
 {
 public:
-    struct Input
-    {
-        InputPortConfigPtr port;
-        DataDescriptorPtr descriptor;  // null while the input is not read
-    };
+    using Input = FbInput;
+    using FbInputSetup::FbInputSetup;
 
-    using FbOutputSetup::FbOutputSetup;
-
-    const std::vector<Input>& inputs() const { return inputList; }
     const DataDescriptorPtr& domain() const { return domainDescriptor; }
 
     // The time axis of the inputs for a free output, with explicit times
@@ -83,20 +83,11 @@ public:
     // The samples go where provideBuffers says. The block cuts its own windows then, so the window stays 1
     void useOwnBuffers() { ownBuffers = true; }
 
-    // Leaves one input out. With fixed inputs, which the block needs, it is an error
-    void reject(SizeT slot, const std::string& reason)
-    {
-        inputList.at(slot).descriptor = nullptr;
-        rejected.push_back(fmt::format("{}: {}", inputList[slot].port.getLocalId(), reason));
-    }
-
 private:
     template <typename, typename, typename...>
     friend class ProcessingFb;
 
-    std::vector<Input> inputList;
     DataDescriptorPtr domainDescriptor;
-    std::vector<std::string> rejected;
     SizeT window = 1;
     SizeT hop = 1;
     SizeT timeSample = 0;
@@ -189,10 +180,7 @@ protected:
         , params(createParams(dynamicInputs, this->reading))
     {
         this->setOutputs(outputIds);
-        if (dynamicInputs)
-            addFreePort(inputIds.at(0));
-        else
-            this->setInputs(inputIds);
+        this->setInputs(inputIds);
         createReader();
     }
 
@@ -220,20 +208,11 @@ protected:
             inputs.pushBack(port);
         params.setInputs(inputs);
         // A single input never waits for another, so a source faster than its clock (a file replay) must not lose data
-        params.setAdditionalOptions(ports.size() == 1 ? Dict<IString, IBaseObject>({{"CriticalLimitSeconds", 0}}) : nullptr);
+        params.setAdditionalOptions(!dynamicInputs && ports.size() == 1 ? Dict<IString, IBaseObject>({{"CriticalLimitSeconds", 0}}) : nullptr);
         if (!reader.assigned())
             return;
         takeStatus(reader.configure(params));
         restartWindows();
-    }
-
-    void onConnected(const InputPortPtr& port) override
-    {
-        auto lock = this->getRecursiveConfigLock2();
-        if (!reader.assigned() || !freePort.assigned() || port != freePort)
-            return;
-        addFreePort(portPrefix);
-        handle(nullptr);
     }
 
     void removed() override
@@ -328,6 +307,7 @@ private:
     void readAvailable()
     {
         auto lock = this->getAcquisitionLock2();
+        const typename Super::CallbackScope scope(*this);
         while (reader.assigned())
         {
             SizeT count = reader.getAvailableCount();
@@ -377,7 +357,7 @@ private:
                     count = std::min(count, capacity);
                 }
             }
-            return true;
+            return this->isRunning();
         }
         catch (const std::exception& e)
         {
@@ -467,6 +447,8 @@ private:
             this->fail(e.what());
             return false;
         }
+        if (!this->isRunning())  // stopped by a commit in process
+            return false;
         restarted = false;
 
         if (domainPacket.assigned())
@@ -481,14 +463,10 @@ private:
 
     // ---- statuses
 
-    void handle(MultiReader2StatusPtr status)
+    void handle(const MultiReader2StatusPtr& status)
     {
-        while (dynamicInputs && syncPorts(status))
-        {
-        }
-        if (!status.assigned())
-            return;
         takeStatus(status);
+        this->syncPorts();
         this->reconfigureNoLock();
     }
 
@@ -527,18 +505,13 @@ private:
             restartWindows();
         FbSetup setup(this->fixedOutputCount());
         for (const auto& slot : slots)
-            setup.inputList.push_back(slot.input);
-        const auto isRead = [](const FbSetup::Input& input) { return input.descriptor.assigned(); };
-        if (std::none_of(setup.inputList.begin(), setup.inputList.end(), isRead))
+            setup.addInput(slot.input);
+        if (!setup.anyInput())
             return false;
 
         setup.domainDescriptor = inputDomain;
         configure(setup);
-        if (!setup.rejected.empty() && (params.getErrorPolicy() == MultiReader2ErrorPolicy::Invalidate ||
-                                        std::none_of(setup.inputList.begin(), setup.inputList.end(), isRead)))
-            throw std::runtime_error(this->joined(setup.rejected));
-        for (const auto& reason : setup.rejected)
-            this->addWarning(reason);
+        this->checkRejected(setup);
         apply(setup);
         return true;
     }
@@ -555,7 +528,7 @@ private:
                 fmt::format("The buffer ({}) must hold at least the window ({})", setup.buffer, setup.window));
 
         std::vector<bool> nowAccepted;
-        for (const auto& input : setup.inputList)
+        for (const auto& input : setup.inputs())
             nowAccepted.push_back(input.descriptor.assigned());
         if (setup.window != window || setup.hop != hop || setup.timeSample != timeSample || setup.atOnce != atOnce ||
             setup.ownBuffers != ownBuffers || nowAccepted != accepted)
@@ -639,37 +612,6 @@ private:
         return {level, readerMessage()};
     }
 
-    // ---- ports of OneAlwaysEmpty
-
-    void addFreePort(const std::string& prefix)
-    {
-        portPrefix = prefix;
-        freePort = this->createAndAddInputPort(fmt::format("{}_{}", prefix, nextPortId++), PacketReadyNotification::None);
-    }
-
-    // A port joins the reader when it is no longer the free one, and is removed when its signal left
-    bool syncPorts(MultiReader2StatusPtr& status)
-    {
-        auto inputs = List<IComponent>();
-        std::vector<InputPortConfigPtr> left;
-        for (const InputPortConfigPtr port : this->inputPorts.getItems(search::Any()))
-        {
-            if (port == freePort)
-                continue;
-            if (port.getSignal().assigned())
-                inputs.pushBack(port);
-            else
-                left.push_back(port);
-        }
-        if (left.empty() && inputs.getCount() == params.getInputs().getCount())
-            return false;
-        params.setInputs(inputs);
-        status = reader.configure(params);
-        for (const auto& port : left)
-            this->removeInputPort(port);
-        return true;
-    }
-
     const bool dynamicInputs;
     const std::shared_ptr<const FbReading> reading;
     MultiReader2ParamsPtr params;
@@ -694,10 +636,6 @@ private:
     std::vector<void*> targets;
     SizeT carried = 0;  // samples kept at the front of every slot for the next window
     Int carriedTick = 0;
-
-    InputPortConfigPtr freePort;
-    std::string portPrefix;
-    int nextPortId = 1;
 };
 
 END_NAMESPACE_OPENDAQ

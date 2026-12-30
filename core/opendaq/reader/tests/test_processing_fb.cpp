@@ -774,11 +774,13 @@ struct Engine
 struct AsyncSettings
 {
     bool cancelOlder;
+    bool immediate;  // the engine finishes a job before it returns
     double scale;
 
     void declare(const SettingsBinder& bind)
     {
         bind(cancelOlder, BoolProperty("CancelOlder", False));
+        bind(immediate, BoolProperty("Immediate", False));
         bind(scale, FloatProperty("Scale", 1.0));
     }
 };
@@ -817,7 +819,10 @@ private:
                     send(0, time, settings.scale * max);
                 });
             };
-            engine->jobs.push_back(std::move(job));
+            if (settings.immediate)
+                job->done(std::max(job->data[0], job->data[1]));
+            else
+                engine->jobs.push_back(std::move(job));
         }
     }
 };
@@ -963,6 +968,8 @@ private:
             send(9, 0, 1.0);
         if (settings.mistake == 3)
             send(0, 0, 1);
+        if (settings.mistake == 5)
+            reconfigure();
         for (SizeT row = 0; row < samples.count(); ++row)
             for (SizeT i = 0; i < outputCount(); ++i)
             {
@@ -2130,12 +2137,13 @@ TEST_F(ProcessingFbTest, PortsChangeWhileDataFlows)
     fb.getInputPorts()[0].connect(u.value);
     fb.getInputPorts()[1].connect(i.value);
     std::atomic<bool> stop{false};
+    Int next = 0;
     std::thread writer([&]
     {
-        for (Int n = 0; !stop; ++n)
+        for (; !stop; next += 10)
         {
-            u.send<double>(10 * n, V(10, 2.0));
-            i.send<double>(10 * n, V(10, 3.0));
+            u.send<double>(next, V(10, 2.0));
+            i.send<double>(next, V(10, 3.0));
         }
     });
     for (int n = 0; n < 200; ++n)
@@ -2145,8 +2153,8 @@ TEST_F(ProcessingFbTest, PortsChangeWhileDataFlows)
     wait();
     EXPECT_EQ(status(fb), "Ok") << message(fb);
     Sink sink(context, fb.getSignals()[0]);
-    u.send<double>(100000000, {2});
-    i.send<double>(100000000, {3});
+    u.send<double>(next, {2});
+    i.send<double>(next, {3});
     wait();
     sink.take();
     ASSERT_FALSE(sink.values.empty());
@@ -2214,6 +2222,29 @@ TEST_F(ProcessingFbTest, ResultsArriveLaterFromAnotherThread)
     EXPECT_EQ(message(fb), "negative maximum");
     fb.setPropertyValue("Scale", 1.0);
     EXPECT_EQ(status(fb), "Ok") << message(fb);
+}
+
+TEST_F(ProcessingFbTest, ResultsCanBeReadyBeforeProcessReturns)
+{
+    const auto fb = create<AsyncMaxFb>();
+    fb.setPropertyValue("Immediate", True);
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {1, 2, 4, 3});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 4}));
+    source.send<double>(4, {-1, -1, 5, 6});
+    wait();
+    EXPECT_EQ(message(fb), "negative maximum");
+    fb.setPropertyValue("Scale", 2.0);
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    source.send<double>(8, {7, 8});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 4, 16}));
 }
 
 TEST_F(ProcessingFbTest, ResultsAfterTheBlockIsGoneAreDropped)
@@ -2325,6 +2356,7 @@ TEST_F(ProcessingFbTest, OutputMistakesAreReported)
     EXPECT_EQ(afterASample(2, true), "send to output index 9; number of outputs: 2");
     EXPECT_EQ(afterASample(3, true), "Output Volt0: send was called with another sample type");
     EXPECT_EQ(afterASample(4, false), "Output Volt0 is sent by the base");
+    EXPECT_EQ(afterASample(5, false), "reconfigure was called from a function that the base calls");
     afterASample(0, true);
     EXPECT_EQ(status(fb), "Ok") << message(fb);
 }
