@@ -1,1605 +1,432 @@
-#include <opendaq/function_block_ptr.h>
-#include <ref_fb_module/arial.ttf.h>
-#include <ref_fb_module/renderer_fb_impl.h>
-#include <opendaq/event_packet_ids.h>
-#include <opendaq/event_packet_params.h>
-#include <opendaq/event_packet_ptr.h>
-#include <opendaq/input_port_factory.h>
-#include <opendaq/data_descriptor_ptr.h>
-#include <opendaq/custom_log.h>
-#include <ref_fb_module/dispatch.h>
-#include <coreobjects/eval_value_factory.h>
-#include <opendaq/thread_name.h>
-#include <date/date.h>
-#include <iomanip>
-#include <opendaq/component_type_private.h>
-#include <opendaq/work_factory.h>
 #include <coreobjects/callable_info_factory.h>
+#include <opendaq/custom_log.h>
+#include <opendaq/range_type.h>
 #include <opendaq/reader_utils.h>
+#include <opendaq/thread_name.h>
+#include <opendaq/work_factory.h>
+#include <ref_fb_module/renderer_fb_impl.h>
+
+#include <algorithm>
+#include <chrono>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
+
 namespace Renderer
 {
 
-RendererFbImpl::RendererFbImpl(const ModuleInfoPtr& moduleInfo,
-                               const ContextPtr& ctx, 
-                               const ComponentPtr& parent, 
-                               const StringPtr& localId,
-                               const PropertyObjectPtr& config)
-    : FunctionBlock(CreateType(moduleInfo), ctx, parent, localId)
-    , rendererStopRequested(false)
-    , resolutionChangedFlag(false)
-    , inputPortCount(0)
-    , axisColor(150, 150, 150)
-    , futureComponentStatus(ComponentStatus::Ok)
-    , futureComponentMessage("")
+using Clock = std::chrono::steady_clock;
+static constexpr std::chrono::milliseconds FramePeriod{20};
+
+RendererFbImpl::RendererFbImpl(const FbArgs& args, const PropertyObjectPtr& config)
+    : PacketSinkFb(CreateType(args.moduleInfo), args, {"Input"})
 {
-    if (context.getScheduler().isMainLoopSet())
-        if (config.assigned() && config.hasProperty("UseMainLoopForRenderer"))
-            rendererUsesMainLoop = config.getPropertyValue("UseMainLoopForRenderer");
+    if (context.getScheduler().isMainLoopSet() && config.assigned() && config.hasProperty("UseMainLoopForRenderer"))
+        useMainLoop = config.getPropertyValue("UseMainLoopForRenderer");
 
 #ifdef __APPLE__
-    if (!rendererUsesMainLoop)
+    if (!useMainLoop)
         DAQ_THROW_EXCEPTION(InvalidParameterException, "Renderer function block requires the main loop to be set on scheduler for macOS.");
 #endif
 
-    initComponentStatus();
-    initProperties();
-    updateInputPorts();
-    initializeRenderer();
-}
-
-void RendererFbImpl::rendererStopRequesteding()
-{
-    if (!rendererStopRequested)
-    {
-        rendererStopRequested = true;
-        cv.notify_one();
-    }
+    objPtr.addProperty(FunctionPropertyBuilder("OpenWindow", ProcedureInfo()).setReadOnly(true).build());
+    objPtr.asPtr<IPropertyObjectProtected>(true).setProtectedPropertyValue("OpenWindow", Procedure([this] { openWindow(); }));
+    openWindow();
 }
 
 RendererFbImpl::~RendererFbImpl()
 {
-    rendererStopRequesteding();
-
+    stopping = true;
     if (renderThread.joinable())
         renderThread.join();
-    LOGP_D("Render thread stopped")
+}
+
+void RendererFbImpl::removed()
+{
+    stopping = true;
+    PacketSinkFb::removed();
 }
 
 FunctionBlockTypePtr RendererFbImpl::CreateType(const ModuleInfoPtr& moduleInfo)
 {
-    auto defaultConfig = PropertyObject();
+    const auto defaultConfig = PropertyObject();
 #ifdef __APPLE__
     defaultConfig.addProperty(BoolProperty("UseMainLoopForRenderer", true));
 #else
     defaultConfig.addProperty(BoolProperty("UseMainLoopForRenderer", false));
 #endif
-
-    auto fbType = FunctionBlockType(
-        "RefFBModuleRenderer",
-        "Renderer",
-        "Signal visualization",
-        defaultConfig
-    );
-    checkErrorInfo(fbType.asPtr<IComponentTypePrivate>(true)->setModuleInfo(moduleInfo));
-    return fbType;
+    return makeFbType("RefFBModuleRenderer",
+                      "Renderer",
+                      "Signal visualization",
+                      FunctionBlockInputPolicy::OneAlwaysEmpty,
+                      moduleInfo,
+                      nullptr,
+                      defaultConfig);
 }
 
-void RendererFbImpl::removed()
+static bool isNumber(SampleType type)
 {
-    rendererStopRequesteding();
-
-    FunctionBlockImpl::removed();
+    return type >= SampleType::Float32 && type <= SampleType::Int64;
 }
 
-void RendererFbImpl::initProperties()
+void RendererFbImpl::configure(PacketSinkSetup& setup)
 {
-    auto onPropertyValueWrite = [this](PropertyObjectPtr& obj, PropertyValueEventArgsPtr& args) { propertyChanged(); };
+    if (settings.duration <= 0)
+        throw std::runtime_error("Duration must be above 0");
 
-    const auto durationProp = FloatPropertyBuilder("Duration", 1.0).setSuggestedValues(List<Float>(0.01, 0.1, 1.0, 10.0)).build();
-    objPtr.addProperty(durationProp);
-    objPtr.getOnPropertyValueWrite("Duration") += onPropertyValueWrite;
-
-    const auto singleXAxisProp = BoolProperty("SingleXAxis", False);
-    objPtr.addProperty(singleXAxisProp);
-    objPtr.getOnPropertyValueWrite("SingleXAxis") += onPropertyValueWrite;
-
-    const auto singleYAxisProp = BoolPropertyBuilder("SingleYAxis", False).setVisible(EvalValue("$SingleXAxis")).build();
-    objPtr.addProperty(singleYAxisProp);
-    objPtr.getOnPropertyValueWrite("SingleYAxis") += onPropertyValueWrite;
-
-    const auto lineThicknessProp = FloatProperty("LineThickness", 1.0);
-    objPtr.addProperty(lineThicknessProp);
-    objPtr.getOnPropertyValueWrite("LineThickness") += onPropertyValueWrite;
-
-    const auto freezeProp = BoolProperty("Freeze", False);
-    objPtr.addProperty(freezeProp);
-    objPtr.getOnPropertyValueWrite("Freeze") += onPropertyValueWrite;
-
-    const auto resolutionProp =
-        SelectionProperty("Resolution", List<IString>("640x480", "800x600", "1024x768", "1280x720", "1920x1080", "2560x1440"), 1);
-    objPtr.addProperty(resolutionProp);
-    objPtr.getOnPropertyValueWrite("Resolution") += [this](PropertyObjectPtr& /*obj*/, PropertyValueEventArgsPtr& /*args*/)
+    std::vector<Trace> updated;
+    for (SizeT i = 0; i < setup.inputs().size(); ++i)
     {
-        resolutionChanged();
+        const auto input = setup.inputs()[i];
+        if (!input.descriptor.assigned())
+            continue;
+        if (!isNumber(input.descriptor.getSampleType()))
+        {
+            setup.reject(i, "the samples must be real numbers");
+            continue;
+        }
+        if (input.descriptor.getDimensions().getCount() > 1)
+        {
+            setup.reject(i, "matrices are not supported");
+            continue;
+        }
+        const auto domain = input.domainDescriptor;
+        if (!domain.assigned() || !domain.getTickResolution().assigned())
+        {
+            setup.reject(i, "the signal needs a domain with a tick resolution");
+            continue;
+        }
+        if (!isNumber(domain.getSampleType()) && domain.getSampleType() != SampleType::RangeInt64)
+        {
+            setup.reject(i, "the domain must be real numbers");
+            continue;
+        }
+        updated.push_back(makeTrace(setup, input));
+    }
+    traces = std::move(updated);
+
+    if (!settings.freeze)
+        for (auto& trace : traces)
+        {
+            trace.chunks.insert(trace.chunks.end(), trace.arrivedWhileFrozen.begin(), trace.arrivedWhileFrozen.end());
+            trace.arrivedWhileFrozen.clear();
+            dropOld(trace.chunks, trace.descriptor.getDimensions().getCount() == 1);
+        }
+
+    sharedX = settings.singleXAxis;
+    if (const auto reason = reasonAgainstSharedX(); sharedX && !reason.empty())
+    {
+        sharedX = false;
+        setup.warn("The inputs can't share an X axis: " + reason);
+    }
+    if (settings.useCustom2dRange && settings.custom2dMinRange >= settings.custom2dMaxRange)
+        setup.warn("Custom2dMaxRange must be above Custom2dMinRange; the whole range is drawn");
+}
+
+// Goes on with the history while the input keeps its signal and domain
+RendererFbImpl::Trace RendererFbImpl::makeTrace(PacketSinkSetup& setup, const PacketInput& input)
+{
+    Trace trace;
+    trace.port = input.port;
+    trace.signal = input.port.getSignal();
+    trace.descriptor = input.descriptor;
+    trace.domainDescriptor = input.domainDescriptor;
+
+    const auto& domain = input.domainDescriptor;
+    const auto resolution = domain.getTickResolution();
+    trace.unitsPerTick = static_cast<double>(resolution.getNumerator()) / static_cast<double>(resolution.getDenominator());
+
+    const auto unit = domain.getUnit();
+    if (unit.assigned())
+        trace.unit = fmt::format("{} {}", unit.getQuantity(), unit.getSymbol());
+    const auto origin = domain.getOrigin();
+    if (origin.assigned() && origin.getLength() > 0 && unit.assigned() && unit.getSymbol() == "s" && unit.getQuantity() == "time")
+    {
+        bool parsed = false;
+        const auto epoch = reader::parseEpoch(origin, &parsed);
+        if (parsed)
+            trace.origin = std::chrono::duration<double>(epoch.time_since_epoch()).count();
+        else
+            setup.warn(fmt::format("{}: the origin \"{}\" is not a time and is ignored", input.port.getLocalId(), origin));
+    }
+
+    const auto before = std::find_if(traces.begin(), traces.end(), [&input](const Trace& other) { return other.port == input.port; });
+    if (before == traces.end() || before->signal != trace.signal || before->domainDescriptor != trace.domainDescriptor ||
+        before->descriptor.getDimensions() != trace.descriptor.getDimensions())
+        return trace;
+    trace.started = before->started;
+    trace.base = before->base;
+    trace.firstTick = before->firstTick;
+    trace.firstValue = before->firstValue;
+    trace.nextTick = before->nextTick;
+    trace.chunks = std::move(before->chunks);
+    trace.arrivedWhileFrozen = std::move(before->arrivedWhileFrozen);
+    return trace;
+}
+
+std::string RendererFbImpl::reasonAgainstSharedX() const
+{
+    for (SizeT i = 1; i < traces.size(); ++i)
+    {
+        const auto& first = traces.front();
+        const auto& other = traces[i];
+        if (first.descriptor.getDimensions().getCount() != other.descriptor.getDimensions().getCount())
+            return "some have arrays";
+        if (first.origin.has_value() != other.origin.has_value())
+            return "only some have a time origin";
+        if (first.unit != other.unit)
+            return "their domains have different units";
+    }
+    return "";
+}
+
+void RendererFbImpl::receive(const PacketInput& input, const DataPacketPtr& packet)
+{
+    const auto domainPacket = packet.getDomainPacket();
+    if (!open || packet.getSampleCount() == 0 || !domainPacket.assigned() || domainPacket.getSampleCount() < packet.getSampleCount())
+        return;
+    const auto trace = std::find_if(traces.begin(), traces.end(), [&input](const Trace& trace) { return trace.port == input.port; });
+    if (trace == traces.end())
+        return;
+
+    auto& chunks = settings.freeze ? trace->arrivedWhileFrozen : trace->chunks;
+    chunks.push_back(makeChunk(*trace, packet));
+    dropOld(chunks, trace->descriptor.getDimensions().getCount() == 1);
+}
+
+template <typename Visitor>
+static void visitTicks(const DataPacketPtr& packet, Visitor&& visit)
+{
+    const void* data = packet.getData();
+    switch (packet.getDataDescriptor().getSampleType())
+    {
+        case SampleType::Float32: return visit(static_cast<const float*>(data));
+        case SampleType::Float64: return visit(static_cast<const double*>(data));
+        case SampleType::UInt8: return visit(static_cast<const std::uint8_t*>(data));
+        case SampleType::Int8: return visit(static_cast<const std::int8_t*>(data));
+        case SampleType::UInt16: return visit(static_cast<const std::uint16_t*>(data));
+        case SampleType::Int16: return visit(static_cast<const std::int16_t*>(data));
+        case SampleType::UInt32: return visit(static_cast<const std::uint32_t*>(data));
+        case SampleType::Int32: return visit(static_cast<const std::int32_t*>(data));
+        case SampleType::UInt64: return visit(static_cast<const std::uint64_t*>(data));
+        case SampleType::Int64: return visit(static_cast<const std::int64_t*>(data));
+        case SampleType::RangeInt64: return visit(static_cast<const RangeType64*>(data));
+        default: return;
+    }
+}
+
+ChunkPtr RendererFbImpl::makeChunk(Trace& trace, const DataPacketPtr& packet) const
+{
+    auto chunk = std::make_shared<Chunk>();
+    chunk->packet = packet;
+
+    const auto domainPacket = packet.getDomainPacket();
+    const auto descriptor = domainPacket.getDataDescriptor();
+    Int offset = 0;
+    if (const auto info = descriptor.getReferenceDomainInfo(); info.assigned() && info.getReferenceDomainOffset().assigned())
+        offset = info.getReferenceDomainOffset();
+
+    const auto start = [&trace, offset](Int tick, double value)
+    {
+        if (trace.started)
+            return;
+        trace.started = true;
+        trace.firstTick = tick;
+        trace.firstValue = value;
+        trace.base = trace.origin.value_or(0.0) + (static_cast<double>(offset) + value) * trace.unitsPerTick;
     };
 
-    const auto showLastValueProp = BoolProperty("ShowLastValue", False);
-    objPtr.addProperty(showLastValueProp);
-    objPtr.getOnPropertyValueWrite("ShowLastValue") += onPropertyValueWrite;
-
-    const auto useCustomMinMaxValue = BoolProperty("UseCustomMinMaxValue", False);
-    objPtr.addProperty(useCustomMinMaxValue);
-    objPtr.getOnPropertyValueWrite("UseCustomMinMaxValue") += onPropertyValueWrite;
-
-    const auto customHighValueProp = FloatPropertyBuilder("CustomMaxValue", 10.0).setVisible(EvalValue("$UseCustomMinMaxValue")).build();
-    objPtr.addProperty(customHighValueProp);
-    objPtr.getOnPropertyValueWrite("CustomMaxValue") += onPropertyValueWrite;
-
-    const auto customLowValueProp = FloatPropertyBuilder("CustomMinValue", -10.0).setVisible(EvalValue("$UseCustomMinMaxValue")).build();
-    objPtr.addProperty(customLowValueProp);
-    objPtr.getOnPropertyValueWrite("CustomMinValue") += onPropertyValueWrite;
-
-    const auto useCustom2dRangeValueProp = BoolPropertyBuilder("UseCustom2dRangeValue", false).build();
-    objPtr.addProperty(useCustom2dRangeValueProp);
-    objPtr.getOnPropertyValueWrite("UseCustom2dRangeValue") += onPropertyValueWrite;
-
-    const auto custom2dMinRangeProp = IntPropertyBuilder("Custom2dMinRange", 0).setVisible(EvalValue("$UseCustom2dRangeValue")).build();
-    objPtr.addProperty(custom2dMinRangeProp);
-    objPtr.getOnPropertyValueWrite("Custom2dMinRange") += onPropertyValueWrite;
-
-    const auto custom2dMaxRangeProp = IntPropertyBuilder("Custom2dMaxRange", 100).setVisible(EvalValue("$UseCustom2dRangeValue")).build();
-    objPtr.addProperty(custom2dMaxRangeProp);
-    objPtr.getOnPropertyValueWrite("Custom2dMaxRange") += onPropertyValueWrite;
-
-    objPtr.addProperty(FunctionPropertyBuilder("OpenWindow", ProcedureInfo()).setReadOnly(true).build());
-    objPtr.asPtr<IPropertyObjectProtected>(true).setProtectedPropertyValue("OpenWindow", Procedure([this]
+    const auto rule = descriptor.getRule();
+    if (rule.getType() == DataRuleType::Linear && descriptor.getSampleType() != SampleType::Float32 &&
+        descriptor.getSampleType() != SampleType::Float64)
     {
-        startRendererWindow();
-    }));
-
-    readProperties();
-    readResolutionProperty();
-}
-
-void RendererFbImpl::propertyChanged()
-{
-    readProperties();
-}
-
-void RendererFbImpl::resolutionChanged()
-{
-    readResolutionProperty();
-    resolutionChangedFlag = true;
-}
-
-void RendererFbImpl::readProperties()
-{
-    duration = objPtr.getPropertyValue("Duration");
-    LOG_T("Properties: Duration {}", duration)
-    singleXAxis = objPtr.getPropertyValue("SingleXAxis");
-    LOG_T("Properties: SingleXAxis {}", singleXAxis)
-    singleYAxis = objPtr.getPropertyValue("SingleYAxis");
-    LOG_T("Properties: SingleYAxis {}", singleYAxis)
-    freeze = objPtr.getPropertyValue("Freeze");
-    LOG_T("Properties: Freeze {}", freeze)
-    showLastValue = objPtr.getPropertyValue("ShowLastValue");
-    LOG_T("Properties: ShowLastValue {}", showLastValue)
-    lineThickness = objPtr.getPropertyValue("LineThickness");
-    LOG_T("Properties: LineThickness {}", lineThickness)
-
-    useCustomMinMaxValue = objPtr.getPropertyValue("UseCustomMinMaxValue");
-    LOG_T("Properties: UseCustomMinMaxValue {}", useCustomMinMaxValue)
-    customMinValue = objPtr.getPropertyValue("CustomMinValue");
-    LOG_T("Properties: CustomMinValue {}", customMinValue)
-    customMaxValue = objPtr.getPropertyValue("CustomMaxValue");
-    LOG_T("Properties: CustomMaxValue {}", customMaxValue)
-
-    useCustom2dRangeValue = objPtr.getPropertyValue("UseCustom2dRangeValue");
-    LOG_T("Properties: UseCustom2dRangeValue {}", useCustom2dRangeValue);
-    custom2dMinRange = objPtr.getPropertyValue("Custom2dMinRange");
-    custom2dMaxRange = objPtr.getPropertyValue("Custom2dMaxRange");
-
-    LOG_T("Properties: Custom2dMinRange {}", custom2dMinRange);
-    LOG_T("Properties: Custom2dMaxRange {}", custom2dMaxRange);
-    if (custom2dMinRange > custom2dMaxRange)
-    {
-        setComponentStatusWithMessage(ComponentStatus::Error, "Property custom2dMaxRange has to be more than custom2dMinRange");
-    }
-    else
-    {
-        setComponentStatus(ComponentStatus::Ok);
-    }
-}
-
-void RendererFbImpl::readResolutionProperty()
-{
-    resolution = objPtr.getPropertyValue("Resolution");
-    LOG_T("Properties: Resolution {}", resolution)
-}
-
-void RendererFbImpl::logAndSetFutureComponentStatus(ComponentStatus status, StringPtr message)
-{
-    if (status == ComponentStatus::Warning)
-    {
-        LOG_W("{}", message)
-    }
-    else if (status == ComponentStatus::Error)
-    {
-        LOG_E("{}", message)
-    }
-    else
-    {
-        LOG_I("{}", message)
+        const Int delta = rule.getParameters().get("delta");
+        const Int ruleStart = rule.getParameters().get("start");
+        const auto packetOffset = domainPacket.getOffset();
+        const Int first = ruleStart + (packetOffset.assigned() ? packetOffset.getIntValue() : 0);
+        start(first, static_cast<double>(first));
+        chunk->joins = first == trace.nextTick;
+        chunk->start = static_cast<double>(first - trace.firstTick) * trace.unitsPerTick;
+        chunk->step = static_cast<double>(delta) * trace.unitsPerTick;
+        trace.nextTick = first + delta * static_cast<Int>(packet.getSampleCount());
+        return chunk;
     }
 
-    futureComponentStatus = status;
-    futureComponentMessage = message;
+    chunk->joins = true;
+    chunk->times.resize(packet.getSampleCount());
+    visitTicks(domainPacket,
+               [&](const auto* ticks)
+               {
+                   using Tick = std::decay_t<decltype(*ticks)>;
+                   for (SizeT i = 0; i < chunk->times.size(); ++i)
+                   {
+                       double fromFirst;
+                       if constexpr (std::is_floating_point_v<Tick>)
+                       {
+                           start(0, static_cast<double>(ticks[i]));
+                           fromFirst = static_cast<double>(ticks[i]) - trace.firstValue;
+                       }
+                       else
+                       {
+                           Int tick;
+                           if constexpr (std::is_same_v<Tick, RangeType64>)
+                               tick = ticks[i].start;
+                           else
+                               tick = static_cast<Int>(ticks[i]);
+                           start(tick, static_cast<double>(tick));
+                           fromFirst = static_cast<double>(tick - trace.firstTick);
+                       }
+                       chunk->times[i] = fromFirst * trace.unitsPerTick;
+                   }
+               });
+    return chunk;
 }
 
-void RendererFbImpl::updateInputPorts()
+static double endOf(const Chunk& chunk)
 {
-    for (auto it = signalContexts.begin(); it != signalContexts.end();)
-    {
-        if (!it->inputPort.getSignal().assigned())
-        {
-            removeInputPort(it->inputPort);
-            it = signalContexts.erase(it);
-        }
-        else
-            ++it;
-    }
-
-    const auto inputPort = createAndAddInputPort(fmt::format("Input{}", inputPortCount++), PacketReadyNotification::SameThread);
-
-    signalContexts.emplace_back(SignalContext{ 0, inputPort });
-    for (size_t i = 0; i < signalContexts.size(); i++)
-        signalContexts[i].index = i;
+    return chunk.timeOf(chunk.packet.getSampleCount() - 1);
 }
 
-void RendererFbImpl::renderSignals(sf::RenderTarget& renderTarget, const sf::Font& renderFont)
+void RendererFbImpl::dropOld(std::deque<ChunkPtr>& chunks, bool isArray) const
 {
-    for (auto& sigCtx : signalContexts)
-    {
-        if (sigCtx.valid)
-            SAMPLE_TYPE_DISPATCH(sigCtx.domainSampleType, renderSignal, sigCtx, renderTarget, renderFont);
-    }
-}
-
-sf::Color RendererFbImpl::getColor(const SignalContext& signalContext)
-{
-    switch(signalContext.index % 6)
-    {
-        case 0:
-            return sf::Color::Red;
-        case 1:
-            return sf::Color::Yellow;
-        case 2:
-            return sf::Color::Green;
-        case 3:
-            return sf::Color::Magenta;
-        case 4:
-            return sf::Color::Cyan;
-        case 5:
-            return sf::Color::Blue;
-        default:
-            return sf::Color::White;
-    }
-}
-
-static SampleType packetSampleType(const DataPacketPtr& packet, SampleType fallback)
-{
-    const auto descriptor = packet.getDataDescriptor();
-    if (descriptor.assigned())
-        return descriptor.getSampleType();
-
-    return fallback;
-}
-
-static double readSampleValue(const void* data, SampleType sampleType, size_t index)
-{
-    switch (sampleType)
-    {
-        case (SampleType::Float32):
-            return static_cast<const float*>(data)[index];
-        case (SampleType::Float64):
-            return static_cast<const double*>(data)[index];
-        case (SampleType::UInt8):
-            return static_cast<const uint8_t*>(data)[index];
-        case (SampleType::Int8):
-            return static_cast<const int8_t*>(data)[index];
-        case (SampleType::UInt16):
-            return static_cast<const uint16_t*>(data)[index];
-        case (SampleType::Int16):
-            return static_cast<const int16_t*>(data)[index];
-        case (SampleType::UInt32):
-            return static_cast<const uint32_t*>(data)[index];
-        case (SampleType::Int32):
-            return static_cast<const int32_t*>(data)[index];
-        case (SampleType::UInt64):
-            return static_cast<double>(static_cast<const uint64_t*>(data)[index]);
-        case (SampleType::Int64):
-            return static_cast<double>(static_cast<const int64_t*>(data)[index]);
-        default:
-            return 0.0;
-    }
-}
-
-template <typename T>
-static T readDomainSample(const void* data, SampleType sampleType, size_t index)
-{
-    switch (sampleType)
-    {
-        case (SampleType::Float32):
-            return static_cast<T>(static_cast<const float*>(data)[index]);
-        case (SampleType::Float64):
-            return static_cast<T>(static_cast<const double*>(data)[index]);
-        case (SampleType::UInt8):
-            return static_cast<T>(static_cast<const uint8_t*>(data)[index]);
-        case (SampleType::Int8):
-            return static_cast<T>(static_cast<const int8_t*>(data)[index]);
-        case (SampleType::UInt16):
-            return static_cast<T>(static_cast<const uint16_t*>(data)[index]);
-        case (SampleType::Int16):
-            return static_cast<T>(static_cast<const int16_t*>(data)[index]);
-        case (SampleType::UInt32):
-            return static_cast<T>(static_cast<const uint32_t*>(data)[index]);
-        case (SampleType::Int32):
-            return static_cast<T>(static_cast<const int32_t*>(data)[index]);
-        case (SampleType::UInt64):
-            return static_cast<T>(static_cast<const uint64_t*>(data)[index]);
-        case (SampleType::Int64):
-            return static_cast<T>(static_cast<const int64_t*>(data)[index]);
-        default:
-            return T{};
-    }
-}
-
-template <typename T>
-static T domainStampAs(const DomainStamp& stamp)
-{
-    return std::visit([](auto value) { return static_cast<T>(value); }, stamp);
-}
-
-template <SampleType DST>
-void RendererFbImpl::renderPacket(
-    SignalContext& signalContext,
-    sf::RenderTarget& renderTarget,
-    const sf::Font& renderFont,
-    const DataPacketPtr& packet,
-    bool& havePrevPacket,
-    typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type& nextExpectedDomainPacketValue,
-    std::unique_ptr<Polyline>& line,
-    bool& end)
-{
-    auto domainPacket = packet.getDomainPacket();
-    if (domainPacket.getSampleCount() == 0)
+    if (chunks.empty())
         return;
-
-    auto domainDataDescriptor = domainPacket.getDataDescriptor();
-    auto domainRule = domainDataDescriptor.getRule();
-    size_t signalDimension = signalContext.inputDataSignalDescriptor.getDimensions().getCount();
-
-    if (signalDimension == 1)
-        renderArrayPacketImplicitAndExplicit<DST>(signalContext, domainRule.getType(), renderTarget, renderFont, packet, havePrevPacket, nextExpectedDomainPacketValue, line, end);
-    else
-        renderPacketImplicitAndExplicit<DST>(signalContext, domainRule.getType(), renderTarget, renderFont, packet, havePrevPacket, nextExpectedDomainPacketValue, line, end);
+    const double oldest = endOf(*chunks.back()) - settings.duration;
+    while (chunks.size() > 1 && (isArray || endOf(*chunks.front()) < oldest))
+        chunks.pop_front();
 }
 
-template <SampleType DST>
-void RendererFbImpl::renderPacketImplicitAndExplicit(
-    SignalContext& signalContext,
-    DataRuleType domainRuleType,
-    sf::RenderTarget& renderTarget,
-    const sf::Font& renderFont,
-    const DataPacketPtr& packet,
-    bool& havePrevPacket,
-    typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type& nextExpectedDomainPacketValue,
-    std::unique_ptr<Polyline>& line,
-    bool& end)
+void RendererFbImpl::openWindow()
 {
-    using DestDomainType = typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type;
-
-    const float xSize = signalContext.bottomRight.x - signalContext.topLeft.x;
-    const float xOffset = signalContext.topLeft.x;
-    const float ySize = signalContext.bottomRight.y - signalContext.topLeft.y;
-    const float yOffset = signalContext.bottomRight.y;
-
-    bool gap;
-    auto domainPacket = packet.getDomainPacket();
-    auto domainDataDescriptor = domainPacket.getDataDescriptor();
-    SizeT domainPacketSampleCount{};
-    const auto domainRule = domainDataDescriptor.getRule();
-    const auto domainRuleParams = domainRule.getParameters();
-    const auto domainOffset = domainPacket.getOffset();
-    const auto samplesInPacket = packet.getSampleCount();
-    DestDomainType curDomainPacketValue{};
-    DestDomainType firstDomainPacketValue{};
-    DestDomainType delta{};
-    DestDomainType start{};
-    const void* domainData{};
-    const auto domainSampleType = packetSampleType(domainPacket, signalContext.domainSampleType);
-
-    auto referenceDomainInfo = domainDataDescriptor.getReferenceDomainInfo();
-    DestDomainType referenceDomainOffset = 0;
-    if (referenceDomainInfo.assigned())
-    {
-        auto refDomainOffset = referenceDomainInfo.getReferenceDomainOffset();
-        if (refDomainOffset.assigned())
-        {
-            referenceDomainOffset = refDomainOffset;
-        }
-    }
-
-    if (domainRuleType == DataRuleType::Linear)
-    {
-        delta = domainRuleParams.get("delta");
-        start = domainRuleParams.get("start");
-        firstDomainPacketValue = start + referenceDomainOffset + domainOffset.getIntValue();
-        curDomainPacketValue = firstDomainPacketValue + static_cast<DestDomainType>(samplesInPacket - 1) * delta;
-        gap = havePrevPacket && (curDomainPacketValue + delta) != nextExpectedDomainPacketValue;
-        nextExpectedDomainPacketValue = firstDomainPacketValue + start;
-    }
-    else
-    {
-        domainPacketSampleCount = domainPacket.getSampleCount();
-        domainData = domainPacket.getData();
-        if (domainPacketSampleCount > 0)
-        {
-            firstDomainPacketValue = readDomainSample<DestDomainType>(domainData, domainSampleType, 0) + referenceDomainOffset;
-            curDomainPacketValue =
-                readDomainSample<DestDomainType>(domainData, domainSampleType, domainPacketSampleCount - 1) + referenceDomainOffset;
-        }
-        gap = havePrevPacket && domainPacketSampleCount == 0;
-    }
-
-    DestDomainType firstDomainValue;
-    DestDomainType lastDomainValue;
-    if (singleXAxis)
-    {
-        firstDomainValue = domainStampAs<DestDomainType>(signalContext.singleAxisFirstDomainStamp);
-        lastDomainValue = domainStampAs<DestDomainType>(signalContext.singleAxisLastDomainStamp);
-    }
-    else
-    {
-        firstDomainValue = domainStampAs<DestDomainType>(signalContext.firstDomainStamp);
-        lastDomainValue = domainStampAs<DestDomainType>(signalContext.lastDomainStamp);
-    }
-
-    auto domainFactor = (lastDomainValue - firstDomainValue) / static_cast<double>(xSize);
-
-    double yMax, yMin;
-    getYMinMax(signalContext, yMax, yMin);
-
-    auto valueFactor = (yMax - yMin) / static_cast<double>(ySize);
-
-    if (gap)
-    {
-        renderTarget.draw(*line);
-        line = std::make_unique<Polyline>(lineThickness, LineStyle::solid);
-        line->setColor(getColor(signalContext));
-    }
-
-    havePrevPacket = true;
-
-    if (domainRuleType == DataRuleType::Explicit && domainPacketSampleCount == 0)
+    auto lock = getRecursiveConfigLock2();
+    if (open || stopping)
         return;
+    open = true;
+    if (useMainLoop)
+        return runOnMainLoop();
 
-    // Get sample type from the packet directly
-    const auto sampleType = packetSampleType(packet, signalContext.sampleType);
-    const void* data = packet.getData();
-
-    size_t i = 0;
-    while (i < samplesInPacket)
-    {
-        if (curDomainPacketValue < firstDomainValue)
-            break;
-
-        const double value = readSampleValue(data, sampleType, samplesInPacket - 1 - i);
-        if (!signalContext.lastValueSet)
-        {
-            signalContext.lastValue = value;
-            signalContext.lastValueSet = true;
-        }
-
-        float xPos = xOffset + static_cast<float>(1.0 * (curDomainPacketValue - firstDomainValue) / domainFactor);
-        float yPos = yOffset - static_cast<float>((value - yMin) / valueFactor);
-
-        if (yPos < signalContext.topLeft.y)
-            yPos = signalContext.topLeft.y;
-        else if (yPos > signalContext.bottomRight.y)
-            yPos = signalContext.bottomRight.y;
-
-        line->addPoint(xPos, yPos);
-        if (domainRuleType == DataRuleType::Linear)
-            curDomainPacketValue -= delta;
-        else if (i + 1 < domainPacketSampleCount)
-            curDomainPacketValue =
-                readDomainSample<DestDomainType>(domainData, domainSampleType, domainPacketSampleCount - 2 - i) + referenceDomainOffset;
-        i++;
-    }
-    if (i == 0)
-        end = true;
-}
-
-template <SampleType DST>
-void RendererFbImpl::renderArrayPacketImplicitAndExplicit(
-    SignalContext& signalContext,
-    DataRuleType domainRuleType,
-    sf::RenderTarget& renderTarget,
-    const sf::Font& renderFont,
-    const DataPacketPtr& packet,
-    bool& havePrevPacket,
-    typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type& nextExpectedDomainPacketValue,
-    std::unique_ptr<Polyline>& line,
-    bool& end)
-{
-    const float xSize = signalContext.bottomRight.x - signalContext.topLeft.x;
-    const float xOffset = signalContext.topLeft.x;
-    const float ySize = signalContext.bottomRight.y - signalContext.topLeft.y;
-    const float yOffset = signalContext.bottomRight.y;
-
-    auto domainPacket = packet.getDomainPacket();
-    auto domainDataDescriptor = domainPacket.getDataDescriptor();
-    const auto samplesInPacket = packet.getSampleCount();
-
-    size_t xTickOffset = 0;
-    size_t xTickCount = signalContext.inputDataSignalDescriptor.getDimensions()[0].getSize();
-
-    if (useCustom2dRangeValue && (custom2dMinRange < custom2dMaxRange))
-    {
-        if (custom2dMinRange < xTickCount)
-            xTickOffset = custom2dMinRange;
-        if (custom2dMaxRange + 1 <= xTickCount)
-            xTickCount = custom2dMaxRange + 1;
-        xTickCount -= xTickOffset;
-    }
-
-    double domainFactor = static_cast<double>(xTickCount - 1) / static_cast<double>(xSize);
-
-    double yMax, yMin;
-    getYMinMax(signalContext, yMax, yMin);
-
-    auto valueFactor = (yMax - yMin) / static_cast<double>(ySize);
-
-    end = true;
-    havePrevPacket = false;
-
-    // Get sample type from the packet directly
-    const auto sampleType = packetSampleType(packet, signalContext.sampleType);
-    const void* data = packet.getData();
-
-    if (samplesInPacket == 0)
-        return;
-
-    for (size_t i = 0; i < xTickCount; i++)
-    {
-        const size_t idx = i + xTickOffset;
-        const double value = readSampleValue(data, sampleType, idx);
-
-        float xPos = xOffset + static_cast<float>(1.0 * i / domainFactor);
-        float yPos = yOffset - static_cast<float>((value - yMin) / valueFactor);
-
-        if (yPos < signalContext.topLeft.y)
-            yPos = signalContext.topLeft.y;
-        else if (yPos > signalContext.bottomRight.y)
-            yPos = signalContext.bottomRight.y;
-
-        line->addPoint(xPos, yPos);
-    }
-}
-
-template <SampleType DST>
-void RendererFbImpl::renderSignal(SignalContext& signalContext, sf::RenderTarget& renderTarget, const sf::Font& renderFont)
-{
-    signalContext.lastValueSet = false;
-    if (signalContext.dataPackets.empty())
-        return;
-
-    const sf::Color color = getColor(signalContext);
-
-    auto line = std::make_unique<Polyline>(lineThickness, LineStyle::solid);
-    line->setColor(color);
-
-    typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type nextExpectedDomainPacketValue{};
-    bool havePrevPacket = false;
-    bool end = false;
-
-    auto packetIt = signalContext.dataPackets.begin();
-    for (; packetIt != signalContext.dataPackets.end(); ++packetIt)
-    {
-        renderPacket<DST>(signalContext, renderTarget, renderFont, *packetIt, havePrevPacket, nextExpectedDomainPacketValue, line, end);
-
-        if (end)
-            break;
-    }
-
-    // save last packet for vector signal to escape blinking
-    // in case if there is no new packets - renderer will you this
-    size_t signalDimension = signalContext.inputDataSignalDescriptor.getDimensions().getCount();
-    if (signalDimension == 1 && packetIt != signalContext.dataPackets.end())
-        packetIt++;
-
-    signalContext.dataPackets.erase(packetIt, signalContext.dataPackets.end());
-
-    renderTarget.draw(*line);
-
-    if (signalContext.lastValueSet && showLastValue)
-    {
-        sf::Text lastValueText(renderFont);
-        lastValueText.setFillColor(axisColor);
-        lastValueText.setCharacterSize(16);
-        std::ostringstream valueStr;
-        if (singleXAxis && singleYAxis)
-            valueStr << signalContext.caption;
-        else
-            valueStr << "Value";
-        valueStr << " = " << std::fixed << std::showpoint << std::setprecision(3) << signalContext.lastValue;
-        lastValueText.setString(valueStr.str());
-        const auto valueBounds = lastValueText.getGlobalBounds();
-        float top = signalContext.topLeft.y - valueBounds.size.y * 2.0f;
-        if (singleXAxis && singleYAxis)
-            top += signalContext.index * valueBounds.size.y * 2.0f;
-
-        lastValueText.setPosition({signalContext.bottomRight.x - valueBounds.size.x, top});
-
-        renderTarget.draw(lastValueText);
-    }
-}
-
-void RendererFbImpl::onConnected(const InputPortPtr& inputPort)
-{
-    auto lock = this->getRecursiveConfigLock();
-
-    subscribeToSignalCoreEvent(inputPort.getSignal());
-    updateInputPorts();
-    LOG_T("Connected to port {}", inputPort.getLocalId());
-}
-
-void RendererFbImpl::onDisconnected(const InputPortPtr& inputPort)
-{
-    auto lock = this->getRecursiveConfigLock();
-
-    updateInputPorts();
-    LOG_T("Disconnected from port {}", inputPort.getLocalId());
-}
-
-void RendererFbImpl::getWidthAndHeight(unsigned int& width, unsigned int& height)
-{
-    switch (resolution)
-    {
-        case 0:
-            width = 640;
-            height = 480;
-            break;
-        case 1:
-            width = 800;
-            height = 600;
-            break;
-        case 2:
-            width = 1024;
-            height = 768;
-            break;
-        case 3:
-            width = 1280;
-            height = 720;
-            break;
-        case 4:
-            width = 1920;
-            height = 1080;
-            break;
-        case 5:
-            width = 2560;
-            height = 1440;
-            break;
-    }
-}
-
-void RendererFbImpl::updateSingleXAxis()
-{
-    // we can use singleXAxis only on the same dimension signals
-    if (singleXAxis && signalContexts.size() > 2) 
-    {
-        auto firstSignalDimension = signalContexts.front().inputDataSignalDescriptor.getDimensions().getCount();
-        for (auto sigCtx = signalContexts.begin() + 1; sigCtx != signalContexts.end() - 1; sigCtx++) 
-        {
-            auto curSignalDimension = sigCtx->inputDataSignalDescriptor.getDimensions().getCount();
-            if (firstSignalDimension != curSignalDimension) 
-            {
-                singleXAxis = false;
-                logAndSetFutureComponentStatus(ComponentStatus::Warning, "Renderer has multiple input signals with different dimension. Property singleXAxis is turned off");
-                break;
-            }
-        }
-    }
-}
-
-void RendererFbImpl::initializeRenderer()
-{
-    defaultWaitTime = std::chrono::milliseconds(20);
-    startRendererWindow();
-}
-
-void RendererFbImpl::createRendererWindow()
-{
-    unsigned int width;
-    unsigned int height;
-    getWidthAndHeight(width, height);
-    window = std::make_unique<sf::RenderWindow>(sf::VideoMode({width, height}), "Renderer", sf::Style::Close | sf::Style::Titlebar);
-
-    renderFont = std::make_unique<sf::Font>();
-    if (!renderFont->openFromMemory(ARIAL_TTF, sizeof(ARIAL_TTF)))
-    {
-        window.reset();
-        setComponentStatusWithMessage(ComponentStatus::Error, "Failed to load renderFont");
-        throw std::runtime_error("Failed to load renderFont");
-    }
-
-    topLeft = sf::Vector2(0.0f, 0.0f);
-    bottomRight = sf::Vector2f(width, height);
-    waitTime = std::chrono::steady_clock::now() + defaultWaitTime;
-}
-
-void RendererFbImpl::startRendererWindow()
-{
-    if (window)
-        return;
-
-    // Join previous render thread if it has stopped (e.g. user closed the window via X button)
+    // The thread of a window that was closed takes no lock after it cleared `open`
     if (renderThread.joinable())
         renderThread.join();
-
-    if (rendererUsesMainLoop)
-    {
-        LOGP_D("Using main thread for rendering")
-        const auto scheduler = context.getScheduler();
-        auto thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>();
-        scheduler.scheduleWorkOnMainLoop(Work([this, thisWeakRef = std::move(thisWeakRef)]
-        {
-            const auto thisFb = thisWeakRef.getRef();
-            if (!thisFb.assigned())
-                return;
-
-            createRendererWindow();
-
-            const auto scheduler = context.getScheduler();
-            scheduler.scheduleWorkOnMainLoop(WorkRepetitive([this, thisWeakRef = std::move(thisWeakRef)]
-            {
-                const auto thisFb = thisWeakRef.getRef();
-                if (!thisFb.assigned())
-                    return false;
-
-                if (rendererStopRequested)
-                {
-                    (void)window->setActive(true);
-                    renderFont.reset();
-                    window.reset();
-                }
-
-                if (!window)
-                    return false;
-
-                if (std::chrono::steady_clock::now() < waitTime)
-                    return true;
-
-                const bool result = renderFrame();
-                waitTime += defaultWaitTime;
-                return result;
-            }));
-        }));
-       
-    }
-    else
-    {
-        LOGP_D("Using separate thread for rendering")
-        // Window must be created on the render thread so that Windows delivers WM_CLOSE
-        // to that thread's message queue, ensuring pollEvent() receives sf::Event::Closed.
-        renderThread = std::thread([this]
-        {
-            createRendererWindow();
-            renderLoop();
-        });
-    }
+    renderThread = std::thread([this] { runOnThread(); });
 }
 
-bool RendererFbImpl::renderFrame()
+void RendererFbImpl::windowClosed(const std::string& error)
 {
-    if (resolutionChangedFlag)
+    if (!error.empty())
+        LOG_E("Rendering stopped: {}", error)
+    auto lock = getRecursiveConfigLock2();
+    if (!error.empty())
+        showWarning("Rendering stopped: " + error);
+    open = false;
+    for (auto& trace : traces)
     {
-        resolutionChangedFlag = false;
-        resize(*window);
+        trace.chunks.clear();
+        trace.arrivedWhileFrozen.clear();
     }
-
-    while (auto event = window->pollEvent())
-    {
-        if (event->is<sf::Event::Closed>())
-        {
-            (void)window->setActive(true);
-            renderFont.reset();
-            window.reset();
-            return false;
-        }
-    }
-
-    processSignalContexts();
-
-    window->clear();
-
-    updateSingleXAxis();
-
-    if (singleXAxis)
-        prepareSingleXAxis();
-    renderAxes(*window, *renderFont);
-    renderSignals(*window, *renderFont);
-
-    window->display();
-
-    setComponentStatusWithMessage(futureComponentStatus, futureComponentMessage);
-    futureComponentStatus = ComponentStatus::Ok;
-    futureComponentMessage = "";
-
-    return true;
 }
 
-void RendererFbImpl::renderLoop()
+// The window lives on the thread that created it, which gets its events
+void RendererFbImpl::runOnThread()
 {
     daqNameThread("Renderer");
-
-    auto lock = getUniqueLock();
-    while (!rendererStopRequested && window)
+    std::string error;
+    try
     {
-        cv.wait_until(lock, waitTime);
-        if (rendererStopRequested || !window)
+        RendererView view(makeFrame().settings.resolution);
+        for (auto next = Clock::now(); !stopping && !view.closedByUser(); std::this_thread::sleep_until(next))
+        {
+            drawFrame(view);
+            next = std::max(next + FramePeriod, Clock::now());
+        }
+    }
+    catch (const std::exception& e)
+    {
+        error = e.what();
+    }
+    windowClosed(error);
+}
+
+void RendererFbImpl::runOnMainLoop()
+{
+    struct State
+    {
+        std::unique_ptr<RendererView> view;
+        Clock::time_point next = Clock::now();
+    };
+    context.getScheduler().scheduleWorkOnMainLoop(
+        WorkRepetitive([this, thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>(), state = std::make_shared<State>()]
+    {
+        const auto thisFb = thisWeakRef.getRef();
+        if (!thisFb.assigned() || stopping)
+        {
+            state->view.reset();
+            return false;
+        }
+        if (Clock::now() < state->next)
+            return true;
+        state->next = Clock::now() + FramePeriod;
+
+        std::string error;
+        try
+        {
+            if (!state->view)
+                state->view = std::make_unique<RendererView>(makeFrame().settings.resolution);
+            if (!state->view->closedByUser())
+            {
+                drawFrame(*state->view);
+                return true;
+            }
+        }
+        catch (const std::exception& e)
+        {
+            error = e.what();
+        }
+        state->view.reset();
+        windowClosed(error);
+        return false;
+    }));
+}
+
+// Neither the names nor the drawing need the block's lock, which would hold up the packets
+void RendererFbImpl::drawFrame(RendererView& view)
+{
+    auto frame = makeFrame();
+    for (auto& trace : frame.traces)
+        trace.caption = trace.signal.getName().toStdString() + trace.caption;
+    view.draw(frame);
+}
+
+Frame RendererFbImpl::makeFrame()
+{
+    auto lock = getAcquisitionLock2();
+    Frame frame{settings, sharedX, {}};
+    frame.settings.lineThickness = std::max(settings.lineThickness, 0.1f);  // a dashed line without a thickness never ends
+    for (SizeT i = 0; i < traces.size(); ++i)
+    {
+        const auto& trace = traces[i];
+        if (trace.port.getSignal() != trace.signal)
             continue;
 
-        waitTime += defaultWaitTime;
-
-        if (!renderFrame())
-            return;
-    }
-
-    // Clean up GL resources on the render thread while the GL context is still active.
-    // Resetting after the thread exits would fail because WGL does not allow activating
-    // a context on a different thread.
-    renderFont.reset();
-    window.reset();
-
-    resolutionChangedFlag = false;
-}
-
-void RendererFbImpl::resize(sf::RenderWindow& window)
-{
-    unsigned int width;
-    unsigned int height;
-    getWidthAndHeight(width, height);
-    topLeft = sf::Vector2(0.0f, 0.0f);
-    bottomRight = sf::Vector2f(width, height);
-
-    for (auto& sigCtx : signalContexts)
-    {
-        sigCtx.topLeft = topLeft;
-        sigCtx.bottomRight = bottomRight;
-    }
-
-    window.setSize(sf::Vector2u(width, height));
-    sf::FloatRect viewRect({0.0f, 0.0f}, {static_cast<float>(width), static_cast<float>(height)});
-    window.setView(sf::View(viewRect));
-}
-
-void RendererFbImpl::processSignalContexts()
-{
-    for (auto& sigCtx: signalContexts)
-        processSignalContext(sigCtx);
-}
-
-template <typename Iter, typename Cont>
-bool RendererFbImpl::isLastIter(Iter iter, const Cont& cont)
-{
-    return (iter != cont.end()) && (std::next(iter) != cont.end()) && (std::next(iter, 2) == cont.end());
-}
-
-void RendererFbImpl::renderAxes(sf::RenderTarget& renderTarget, const sf::Font& renderFont)
-{
-    const float xAxisLabelHeight = 40.0f;
-
-    if (singleYAxis && singleXAxis)
-    {
-        yMaxValue = std::numeric_limits<double>::min();
-        yMinValue = std::numeric_limits<double>::max();
-
-        for (auto sigIt = signalContexts.begin(); sigIt != signalContexts.end() - 1; ++sigIt)
+        TraceFrame shown;
+        shown.index = i;
+        shown.signal = trace.signal;
+        if (const auto unit = trace.descriptor.getUnit(); unit.assigned() && unit.getSymbol().getLength() > 0)
+            shown.caption = fmt::format(" [{}]", unit.getSymbol());
+        if (const auto range = trace.descriptor.getValueRange(); range.assigned())
         {
-            if (!sigIt->valid)
-                continue;
-            sigIt->topLeft = sf::Vector2f(75.0f, xAxisLabelHeight);
-            sigIt->bottomRight = sf::Vector2f(bottomRight.x - 25.0f, bottomRight.y - xAxisLabelHeight);
-            if (sigIt->min < yMinValue)
-                yMinValue = sigIt->min;
-            if (sigIt->max > yMaxValue)
-                yMaxValue = sigIt->max;
-
-            if (isLastIter(sigIt, signalContexts))
-                renderAxis(renderTarget, *sigIt, renderFont, true, false);
+            shown.low = range.getLowValue();
+            shown.high = range.getHighValue();
         }
-        renderMultiTitle(renderTarget, renderFont);
+        shown.base = trace.base;
+        shown.hasOrigin = trace.origin.has_value();
+        if (const auto dimensions = trace.descriptor.getDimensions(); dimensions.getCount() == 1)
+            shown.dimension = dimensions[0];
+        shown.chunks.assign(trace.chunks.begin(), trace.chunks.end());
+        if (!shown.chunks.empty())
+            shown.end = endOf(*shown.chunks.back());
+        frame.traces.push_back(std::move(shown));
     }
-    else
-    {
-        const size_t axesCount = signalContexts.size() - 1;
-        float itemHeight;
-        if (singleXAxis)
-            itemHeight = (bottomRight.y - topLeft.y - xAxisLabelHeight) / static_cast<float>(axesCount);
-        else
-            itemHeight = (bottomRight.y - topLeft.y) / static_cast<float>(axesCount);
-        const float width = bottomRight.x - topLeft.x;
-        float curTop = 0.0f;
-        for (auto sigIt = signalContexts.begin(); sigIt != signalContexts.end() - 1; ++sigIt)
-        {
-            if (!sigIt->valid)
-                continue;
-            sigIt->topLeft = sf::Vector2f(75.0f, curTop + xAxisLabelHeight);
-            curTop += itemHeight;
-            float bottom = curTop;
-            if (!singleXAxis)
-                bottom -= xAxisLabelHeight;
-            sigIt->bottomRight = sf::Vector2f(static_cast<float>(width) - 25.0f, bottom);
-            const auto drawXAxisLabels = !singleXAxis || isLastIter(sigIt, signalContexts);
-            renderAxis(renderTarget, *sigIt, renderFont, drawXAxisLabels, true);
-        }
-    }
-}
-
-template <SampleType DST>
-void RendererFbImpl::domainStampToDomainValue(Float& lastDomainValue, const SignalContext& signalContext, DomainStamp domainStamp)
-{
-    using Type = typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type;
-    lastDomainValue = domainStampAs<Type>(domainStamp) * signalContext.domainResNum * 1.0 / signalContext.domainResDen;
-}
-
-void RendererFbImpl::prepareSingleXAxis()
-{
-    if (signalContexts.size() <= 1)
-        return;
-
-    try
-    {
-        auto sigIt = signalContexts.begin();
-        if (!sigIt->valid)
-        {
-            DAQ_THROW_EXCEPTION(InvalidStateException, "First signal not valid");
-        }
-
-        hasTimeOrigin = sigIt->hasTimeOrigin;
-        SAMPLE_TYPE_DISPATCH(sigIt->domainSampleType, domainStampToDomainValue, lastDomainValue, *sigIt, sigIt->lastDomainStamp)
-        lastTimeValue = sigIt->lastTimeValue;
-        domainUnit = sigIt->domainUnit;
-        domainQuantity = sigIt->domainQuantity;
-
-        for (; sigIt != signalContexts.end() - 1; ++sigIt)
-        {
-            if (!sigIt->valid)
-                continue;
-
-            if (sigIt->hasTimeOrigin != hasTimeOrigin)
-            {
-                DAQ_THROW_EXCEPTION(InvalidStateException, "Time origin set on some signals, but not all of them");
-            }
-
-            if (!hasTimeOrigin)
-            {
-               if (domainUnit != sigIt->domainUnit)
-               {
-                    DAQ_THROW_EXCEPTION(InvalidStateException, "Domain unit not equal");
-               }
-
-               if (domainQuantity != sigIt->domainQuantity)
-               {
-                    DAQ_THROW_EXCEPTION(InvalidStateException, "Domain quantity not equal");
-               }
-            }
-
-            if (hasTimeOrigin)
-            {
-               if (sigIt->lastTimeValue > lastTimeValue)
-                   lastTimeValue = sigIt->lastTimeValue;
-            }
-            else
-            {
-               Float dValue{};
-               SAMPLE_TYPE_DISPATCH(sigIt->domainSampleType, domainStampToDomainValue, dValue, *sigIt, sigIt->lastDomainStamp)
-               if (dValue > lastDomainValue)
-                   lastDomainValue = dValue;
-            }
-        }
-
-        for (sigIt = signalContexts.begin(); sigIt != signalContexts.end() - 1; ++sigIt)
-        {
-            SAMPLE_TYPE_DISPATCH(sigIt->domainSampleType, setSingleXAxis, *sigIt, lastTimeValue, lastDomainValue)
-        }
-
-    }
-    catch (const std::exception& e)
-    {
-        logAndSetFutureComponentStatus(ComponentStatus::Error, fmt::format("Unable to configure single X axis: {}", e.what()));
-    }
-}
-
-template <typename T>
-T calc(T time, T num, T den)
-{
-    T q = time / den;
-    T r = time - (q * den);
-    T part1 = q * num;
-    T part2 = (r * num) / den;
-    return part1 + part2;
-}
-
-template <SampleType DST>
-void RendererFbImpl::setSingleXAxis(SignalContext& signalContext, std::chrono::system_clock::time_point lastTimeValue, Float lastDomainValue)
-{
-    using DestDomainType = typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type;
-
-    if (hasTimeOrigin)
-    {
-        auto firstTimeValue = lastTimeValue - timeValueToDuration(duration);
-        signalContext.singleAxisLastDomainStamp = calc<DestDomainType>(
-            lastTimeValue.time_since_epoch().count(), signalContext.domainToTimeDen, signalContext.domainToTimeNum);
-        signalContext.singleAxisFirstDomainStamp = calc<DestDomainType>(
-            firstTimeValue.time_since_epoch().count(),signalContext.domainToTimeDen, signalContext.domainToTimeNum);
-    }
-    else
-    {
-        auto firstDomainValue = lastDomainValue - duration;
-        signalContext.singleAxisLastDomainStamp =
-            calc<DestDomainType>(lastDomainValue, signalContext.domainResDen, signalContext.domainResNum);
-        signalContext.singleAxisFirstDomainStamp =
-            calc<DestDomainType>(firstDomainValue, signalContext.domainResDen, signalContext.domainResNum);
-    }
-}
-
-void RendererFbImpl::getYMinMax(const SignalContext& signalContext, double& yMax, double& yMin)
-{
-    if (useCustomMinMaxValue)
-    {
-        yMax = customMaxValue;
-        yMin = customMinValue;
-    }
-    else
-    {
-        if (singleXAxis && singleYAxis)
-        {
-            yMax = yMaxValue;
-            yMin = yMinValue;
-        }
-        else
-        {
-            yMax = signalContext.max;
-            yMin = signalContext.min;
-        }
-    }
-}
-
-void RendererFbImpl::renderAxis(sf::RenderTarget& renderTarget, SignalContext& signalContext, const sf::Font& renderFont, bool drawXAxisLabels, bool drawTitle)
-{
-    size_t yTickCount = 5;
-
-    size_t xTickOffset = 0;
-    size_t xTickStep = 1;
-    size_t xTickCount = 5;
-
-    daq::ListPtr<daq::IBaseObject> labels{};
-
-    size_t signalDimension = signalContext.inputDataSignalDescriptor.getDimensions().getCount();
-
-    // create label values for horizontal axi
-    if (signalDimension == 1) 
-    {
-        auto domainDataDimension = signalContext.inputDataSignalDescriptor.getDimensions()[0];
-        labels = domainDataDimension.getLabels();
-        xTickCount = labels.getCount();
-        if (useCustom2dRangeValue && (custom2dMinRange < custom2dMaxRange))
-        {
-            if (custom2dMinRange < labels.getCount())
-                xTickOffset = custom2dMinRange;
-            if (custom2dMaxRange + 1 <= labels.getCount())
-                xTickCount = custom2dMaxRange + 1;
-            xTickCount -= xTickOffset;
-        }
-        if (xTickCount > 11)
-        {
-            xTickStep = (xTickCount + 10) / 11;
-        }
-    }
-    else if (signalContext.hasTimeOrigin)
-    {
-        labels = List<IString>();
-        for (size_t i = 0; i < xTickCount; i += xTickStep)
-        {
-            if ((i & 1) == 1)
-            {
-                labels.pushBack(String(""));
-            }
-            else
-            {
-                const auto tp = signalContext.lastTimeValue - timeValueToDuration(duration * (static_cast<double>(xTickCount - 1 - i) / static_cast<double>(xTickCount - 1)));
-                const auto tpms = date::floor<std::chrono::milliseconds>(tp);
-                labels.pushBack(String(date::format("%F %T", tpms)));
-            }
-        }
-    }
-    else
-    {
-        labels = List<IFloat>();
-        for (size_t i = 0; i < xTickCount; i += xTickStep)
-        {
-            labels.pushBack(duration * (static_cast<double>(i) / static_cast<double>(xTickCount - 1)));
-        }
-    }
-
-    // create left border line
-    Polyline leftLine(lineThickness, LineStyle::solid);
-    leftLine.setColor(axisColor);
-    leftLine.addPoint(signalContext.topLeft);
-    leftLine.addPoint(signalContext.topLeft.x, signalContext.bottomRight.y);
-
-    renderTarget.draw(leftLine);
-
-    // create bottom border line
-    Polyline bottomLine(lineThickness, LineStyle::solid);
-    bottomLine.setColor(axisColor);
-    bottomLine.addPoint(signalContext.topLeft.x, signalContext.bottomRight.y);
-    bottomLine.addPoint(signalContext.bottomRight);
-
-    renderTarget.draw(bottomLine);
-
-    // create grid
-    const float xSize = signalContext.bottomRight.x - signalContext.topLeft.x;
-    const float ySize = signalContext.bottomRight.y - signalContext.topLeft.y;
-
-    // create horizontal grid
-    for (size_t i = 1; i < yTickCount; i++)
-    {
-        const float yPos = signalContext.bottomRight.y - (1.0f * i * ySize / static_cast<float>(yTickCount - 1));
-
-        Polyline imLineHorz(lineThickness, LineStyle::dash);
-        imLineHorz.setColor(axisColor);
-        imLineHorz.addPoint(signalContext.topLeft.x, yPos);
-        imLineHorz.addPoint(signalContext.bottomRight.x, yPos);
-        renderTarget.draw(imLineHorz);
-    }
-
-    // create horizontal grid
-    for (size_t i = xTickStep; i < xTickCount; i += xTickStep)
-    {
-        const float xPos = signalContext.topLeft.x + (1.0f * i * xSize / static_cast<float>(xTickCount - 1));
-
-        Polyline imLineVert(lineThickness, LineStyle::dash);
-        imLineVert.setColor(axisColor);
-        imLineVert.addPoint(xPos, signalContext.topLeft.y);
-        imLineVert.addPoint(xPos, signalContext.bottomRight.y);
-        renderTarget.draw(imLineVert);
-    }
-
-    // create labeles for vertical axi
-    for (size_t i = 0; i < yTickCount; i++) 
-    {
-        const float yPos = signalContext.bottomRight.y - (1.0f * static_cast<float>(i) * ySize / static_cast<float>(yTickCount - 1));
-
-        sf::Text valueText(renderFont);
-        valueText.setFillColor(axisColor);
-        valueText.setCharacterSize(16);
-        std::ostringstream valueStr;
-
-        double yMax, yMin;
-        getYMinMax(signalContext, yMax, yMin);
-
-        valueStr << std::fixed << std::showpoint << std::setprecision(2)
-                 << yMin + (yMax - yMin) * (static_cast<double>(i) / static_cast<double>(yTickCount - 1));
-        valueText.setString(valueStr.str());
-        const auto valueBounds = valueText.getGlobalBounds();
-        const auto d = valueText.getCharacterSize() / 2.0f;
-        valueText.setPosition({signalContext.topLeft.x - valueBounds.size.x - d, yPos - valueBounds.size.y / 2.0f - 5.0f});
-
-        renderTarget.draw(valueText);
-    }
-
-    // create labeles for horizontal axi
-    for (size_t i = 0; i < xTickCount; i += xTickStep)
-	{
-        if (!drawXAxisLabels) 
-            break;
-
-        if (xTickCount - 1 - i < xTickStep)
-			i = xTickCount - 1;
-
-        const float xPos = signalContext.topLeft.x + (1.0f * static_cast<float>(i) * xSize / static_cast<float>(xTickCount - 1));
-
-        sf::Text domainText(renderFont);
-        domainText.setFillColor(axisColor);
-        domainText.setCharacterSize(16);
-        std::ostringstream domainStr;
-
-        auto label = labels[i + xTickOffset];
-        if (label.supportsInterface(IFloat::Id))
-            domainStr << std::fixed << std::showpoint << std::setprecision(2) << static_cast<Float>(label);
-        else if (label.supportsInterface(IInteger::Id))
-            domainStr << static_cast<Int>(label);
-        else
-            domainStr << label;
-
-        domainText.setString(domainStr.str());
-        const auto domainBounds = domainText.getGlobalBounds();
-
-        float xOffset;
-        if (i == 0)
-            xOffset = 0;
-        else if (i == xTickCount - 1)
-            xOffset = domainBounds.size.x;
-        else
-            xOffset = domainBounds.size.x / 2.0f;
-
-        domainText.setPosition({xPos - xOffset, signalContext.bottomRight.y + domainBounds.size.y - 5.0f});
-
-        renderTarget.draw(domainText);
-    }
-
-    if (drawTitle)
-    {
-        sf::Text signalText(renderFont);
-        signalText.setStyle(sf::Text::Style::Bold);
-        signalText.setFillColor(getColor(signalContext));
-        signalText.setCharacterSize(16);
-        signalText.setString(signalContext.caption);
-        const auto valueBounds = signalText.getGlobalBounds();
-        const auto d = signalText.getCharacterSize();
-        signalText.setPosition(
-            {(signalContext.topLeft.x + signalContext.bottomRight.x - valueBounds.size.x) / 2, signalContext.topLeft.y - d * 1.5f});
-
-        renderTarget.draw(signalText);
-    }
-}
-
-void RendererFbImpl::renderMultiTitle(sf::RenderTarget& renderTarget, const sf::Font& renderFont)
-{
-    std::vector<std::pair<sf::Text, sf::FloatRect>> list;
-    float totalWidth = 0.0;
-    for (auto sigIt = signalContexts.begin(); sigIt != signalContexts.end() - 1; ++sigIt)
-    {
-        sf::Text signalText(renderFont);
-        signalText.setStyle(sf::Text::Style::Bold);
-        signalText.setFillColor(getColor(*sigIt));
-        signalText.setCharacterSize(16);
-        signalText.setString(sigIt->caption + " ");
-        sf::FloatRect valueBounds = signalText.getGlobalBounds();
-        totalWidth += valueBounds.size.x;
-
-        list.push_back({std::move(signalText), std::move(valueBounds)});
-    }
-
-    float xPos = (bottomRight.x - totalWidth) / 2.0;
-    for (auto& [text, bounds]: list)
-    {
-        text.setPosition({xPos, topLeft.y});
-        xPos += bounds.size.x;
-        renderTarget.draw(text);
-    }
-}
-
-
-void RendererFbImpl::processSignalContext(SignalContext& signalContext)
-{
-    const auto conn = signalContext.inputPort.getConnection();
-    if (!conn.assigned())
-        return;
-
-    PacketPtr packet = conn.dequeue();
-    while (packet.assigned())
-    {
-        if (packet.getType() == PacketType::Event)
-        {
-            auto eventPacket = packet.asPtr<IEventPacket>(true);
-            LOG_T("Processing {} event", eventPacket.getEventId())
-            if (eventPacket.getEventId() == event_packet_id::DATA_DESCRIPTOR_CHANGED)
-            {
-                // TODO handle Null-descriptor params ('Null' sample type descriptors)
-                DataDescriptorPtr valueSignalDescriptor = eventPacket.getParameters().get(event_packet_param::DATA_DESCRIPTOR);
-                DataDescriptorPtr domainSignalDescriptor = eventPacket.getParameters().get(event_packet_param::DOMAIN_DATA_DESCRIPTOR);
-                processSignalDescriptorChanged(signalContext, valueSignalDescriptor, domainSignalDescriptor);
-            }
-        }
-        else if (packet.getType() == PacketType::Data)
-        {
-            auto dataPacket = packet.asPtr<IDataPacket>();
-            processDataPacket(signalContext, dataPacket);
-        }
-
-        packet = conn.dequeue();
-    }
-}
-
-void RendererFbImpl::processSignalDescriptorChanged(SignalContext& signalContext, const DataDescriptorPtr& valueSignalDescriptor, const DataDescriptorPtr& domainSignalDescriptor)
-{
-    if (domainSignalDescriptor.assigned())
-        signalContext.inputDomainDataDescriptor = domainSignalDescriptor;
-
-    if (valueSignalDescriptor.assigned())
-        signalContext.inputDataSignalDescriptor = valueSignalDescriptor;
-
-    configureSignalContext(signalContext);
-}
-
-void RendererFbImpl::processAttributeChanged(SignalContext& signalContext,
-                                             const StringPtr& attrName,
-                                             const BaseObjectPtr& attrValue)
-{
-    if (attrName == "Name")
-        setSignalContextCaption(signalContext, attrValue);
-}
-
-void RendererFbImpl::subscribeToSignalCoreEvent(const SignalPtr& signal)
-{
-    signal.getOnComponentCoreEvent() += event(&RendererFbImpl::processCoreEvent);
-}
-
-void RendererFbImpl::processCoreEvent(ComponentPtr& component, CoreEventArgsPtr& args)
-{
-    if (args.getEventId() == static_cast<Int>(CoreEventId::AttributeChanged))
-    {
-        for (auto& sigCtx: signalContexts)
-        {
-            if (sigCtx.inputPort.getSignal() == component)
-            {
-                const auto params = args.getParameters();
-                const auto name = params.get("AttributeName");
-                const auto value = params.get(name);
-
-                processAttributeChanged(sigCtx, name, value);
-                break;
-            }
-        }
-    }
-}
-
-void RendererFbImpl::configureSignalContext(SignalContext& signalContext)
-{
-    signalContext.valid = false;
-    if (!signalContext.inputDataSignalDescriptor.assigned() || !signalContext.inputDomainDataDescriptor.assigned())
-    {
-        LOG_D("Incomplete input signal descriptors")
-        return;
-    }
-
-    try
-    {
-        const auto domainDataDescriptor = signalContext.inputDomainDataDescriptor;
-        if (!domainDataDescriptor.getTickResolution().assigned())
-        {
-            LOGP_W("Domain resolution not assigned")
-            return;
-        }
-
-        const auto domainRes = domainDataDescriptor.getTickResolution();
-        if (domainRes.assigned())
-        {
-            signalContext.domainResNum = domainRes.getNumerator();
-            signalContext.domainResDen = domainRes.getDenominator();
-            Int gcd = std::gcd(signalContext.domainResDen, signalContext.domainResNum);
-            signalContext.domainResNum /= gcd;
-            signalContext.domainResDen /= gcd;
-        }
-        else
-        {
-            signalContext.domainResNum = 1;
-            signalContext.domainResDen = 1;
-        }
-
-        const auto domainRule = domainDataDescriptor.getRule();
-        if (domainRule.getType() == DataRuleType::Linear)
-        {
-            const auto domainRuleParams = domainRule.getParameters();
-            try
-            {
-                signalContext.domainDelta = domainRuleParams.get("delta");
-                signalContext.domainStart = domainRuleParams.get("start");
-            }
-            catch (const std::exception& e)
-            {
-                DAQ_THROW_EXCEPTION(InvalidPropertyException, "Invalid data rule parameters: {}", e.what());
-            }
-            signalContext.isExplicit = false;
-        }
-        else
-        {
-            signalContext.durationInTicks = static_cast<int64_t>(duration / static_cast<double>(domainDataDescriptor.getTickResolution()));
-            signalContext.isExplicit = true;
-            signalContext.isRange = domainDataDescriptor.getSampleType() == SampleType::RangeInt64;
-        }
-
-        signalContext.domainUnit = domainDataDescriptor.getUnit().getSymbol().toStdString();
-        signalContext.domainQuantity = domainDataDescriptor.getUnit().getQuantity().toStdString();
-        signalContext.domainSampleType = domainDataDescriptor.getSampleType();
-
-        signalContext.hasTimeOrigin = false;
-        const auto origin = domainDataDescriptor.getOrigin();
-        if (origin.assigned() && !origin.toStdString().empty())
-        {
-            try
-            {
-                if (domainDataDescriptor.getUnit().getSymbol() != "s" || domainDataDescriptor.getUnit().getQuantity() != "time")
-                {
-                    LOGP_W("Domain signal not time, origin ignored")
-                }
-                else
-                {
-                    signalContext.origin = reader::parseEpoch(origin);
-                    signalContext.hasTimeOrigin = true;
-                    LOG_D("Origin={}", date::format("%F %T", signalContext.origin))
-
-                    int64_t n = signalContext.domainResNum * std::chrono::system_clock::time_point::period::den;
-                    int64_t d = signalContext.domainResDen * std::chrono::system_clock::time_point::period::num;
-
-                    int64_t gcd_n_d = std::gcd(n, d);
-                    n /= gcd_n_d;
-                    d /= gcd_n_d;
-
-                    signalContext.domainToTimeNum = n;
-                    signalContext.domainToTimeDen = d;
-                }
-            }
-            catch (...)
-            {
-                logAndSetFutureComponentStatus(ComponentStatus::Warning, fmt::format("Invalid origin, ignored: {}", origin));
-            }
-        }
-
-        const auto dataDescriptor = signalContext.inputDataSignalDescriptor;
-        if (dataDescriptor.getDimensions().getCount() > 1)  // matrix not supported on the input
-        {
-            logAndSetFutureComponentStatus(ComponentStatus::Warning, "Matrix signals not supported");
-            return;
-        }
-        signalContext.sampleType = dataDescriptor.getSampleType();
-
-        const auto valueRange = dataDescriptor.getValueRange();
-        if (!valueRange.assigned())
-        {
-            signalContext.min = 0;
-            signalContext.max = 1;
-        }
-        else
-        {
-            signalContext.min = dataDescriptor.getValueRange().getLowValue();
-            signalContext.max = dataDescriptor.getValueRange().getHighValue();
-        }
-        setSignalContextCaption(signalContext);
-
-        signalContext.valid = true;
-        LOGP_D("Signal descriptor changed")
-    }
-    catch (const std::exception& e)
-    {
-        logAndSetFutureComponentStatus(ComponentStatus::Error, fmt::format("Signal descriptor changed error: {}", e.what()));
-    }
-}
-
-void RendererFbImpl::setSignalContextCaption(SignalContext& signalContext, const std::string& caption)
-{
-    if (caption.empty())
-    {
-        auto sig = signalContext.inputPort.getSignal();
-        if (sig.assigned())
-            signalContext.caption = sig.getName().toStdString();
-        else
-            signalContext.caption = "N/A";
-    }
-    else
-        signalContext.caption = caption;
-
-    auto unit = signalContext.inputDataSignalDescriptor.getUnit();
-    if (unit.assigned() && !unit.getSymbol().toStdString().empty())
-        signalContext.caption += fmt::format(" [{}]", unit.getSymbol().toStdString());
-}
-
-void RendererFbImpl::processDataPacket(SignalContext& signalContext, const DataPacketPtr& dataPacket)
-{
-    if (!signalContext.valid)
-        return;
-
-    auto domainPacket = dataPacket.getDomainPacket();
-    if (!domainPacket.assigned())
-    {
-        LOGP_W("Packet recieved, but no domain packet assigned. Packet ignored")
-        return;
-    }
-
-    if (freeze)
-    {
-        signalContext.dataPacketsInFreezeMode.push_front(dataPacket);
-        while (signalContext.dataPacketsInFreezeMode.size() > 1000)
-            signalContext.dataPacketsInFreezeMode.pop_back();
-    }
-    else
-    {
-        while (!signalContext.dataPacketsInFreezeMode.empty())
-        {
-            auto pkt = signalContext.dataPacketsInFreezeMode.back();
-            signalContext.dataPackets.push_front(pkt);
-            signalContext.dataPacketsInFreezeMode.pop_back();
-        }
-        signalContext.dataPackets.push_front(dataPacket);
-        SAMPLE_TYPE_DISPATCH(signalContext.domainSampleType, setLastDomainStamp, signalContext, domainPacket)
-    }
-}
-
-template <SampleType DST>
-void RendererFbImpl::setLastDomainStamp(SignalContext& signalContext, const DataPacketPtr& domainPacket)
-{
-    using DestDomainType = typename SampleTypeToType<DomainTypeCast<DST>::DomainSampleType>::Type;
-
-    const auto domainDataDescriptor = domainPacket.getDataDescriptor();
-    const auto sampleCount = domainPacket.getSampleCount();
-
-    auto referenceDomainInfo = domainDataDescriptor.getReferenceDomainInfo();
-    DestDomainType referenceDomainOffset = 0;
-    if (referenceDomainInfo.assigned())
-    {
-        auto refDomainOffset = referenceDomainInfo.getReferenceDomainOffset();
-        if (refDomainOffset.assigned())
-        {
-            referenceDomainOffset = static_cast<DestDomainType>(refDomainOffset);
-        }
-    }
-
-    DestDomainType lastDomainStamp;
-    if (signalContext.isExplicit)
-    {
-        const auto domainSampleType = packetSampleType(domainPacket, signalContext.domainSampleType);
-        lastDomainStamp =
-            referenceDomainOffset + readDomainSample<DestDomainType>(domainPacket.getData(), domainSampleType, sampleCount - 1);
-    }
-    else
-    {
-        NumberPtr offset = 0;
-        if (domainPacket.getOffset().assigned())
-            offset = domainPacket.getOffset();
-        lastDomainStamp = referenceDomainOffset +
-                          static_cast<DestDomainType>(offset + sampleCount * signalContext.domainDelta + signalContext.domainStart);
-    }
-
-    signalContext.lastDomainStamp = lastDomainStamp;
-    const DestDomainType domainDuration = duration * signalContext.domainResDen / signalContext.domainResNum;
-    signalContext.firstDomainStamp = lastDomainStamp - domainDuration;
-
-    if (signalContext.hasTimeOrigin)
-    {
-        signalContext.lastTimeValue = timestampToTimePoint<DomainTypeCast<DST>::DomainSampleType>(signalContext, lastDomainStamp);
-        signalContext.firstTimeValue = lastTimeValue - timeValueToDuration(duration);
-    }
-}
-
-template <SampleType DomainSampleType>
-std::chrono::system_clock::time_point RendererFbImpl::timestampToTimePoint(const SignalContext& signalContext, typename SampleTypeToType<DomainSampleType>::Type timeStamp)
-{
-    static_assert(DomainSampleType == SampleType::Float64 || DomainSampleType == SampleType::Int64 ||
-                  DomainSampleType == SampleType::UInt64);
-
-    if constexpr (std::is_floating_point_v<typename SampleTypeToType<DomainSampleType>::Type>)
-    {
-        return signalContext.origin + timeValueToDuration(timeStamp);
-    }
-    else
-    {
-        using SourceDomainType = typename SampleTypeToType<DomainSampleType>::Type;
-        const auto tm = calc<SourceDomainType>(timeStamp, signalContext.domainToTimeNum, signalContext.domainToTimeDen);
-        return signalContext.origin + std::chrono::system_clock::time_point::duration(tm);
-    }
-}
-
-std::chrono::system_clock::duration RendererFbImpl::timeValueToDuration(Float timeValue)
-{
-    auto floatDuration = std::chrono::duration<float>(timeValue);
-    return std::chrono::round<std::chrono::system_clock::duration>(floatDuration);
+    return frame;
 }
 
 }
