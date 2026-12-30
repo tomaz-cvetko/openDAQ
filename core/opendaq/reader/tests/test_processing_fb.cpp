@@ -1,5 +1,6 @@
 #include <coreobjects/unit_factory.h>
 #include <gtest/gtest.h>
+#include <opendaq/exceptions.h>
 #include <opendaq/common_settings_fb_impl.h>
 #include <opendaq/context_factory.h>
 #include <opendaq/dimension_factory.h>
@@ -2038,6 +2039,18 @@ TEST_F(ProcessingFbTest, WrongOutputIndexNamesTheOutput)
     fb.getInputPorts()[0].connect(source.value);
     wait();
     EXPECT_EQ(message(fb), "configure set output index 1; number of outputs: 1");
+}
+
+// The reader, not the block, listens to the ports
+TEST_F(ProcessingFbTest, ConnectionsCannotFormACycle)
+{
+    const auto parent = create<ScaleParentFb>();
+    const auto first = parent.addFunctionBlock("TestScaleInstance");
+    const auto second = parent.addFunctionBlock("TestScaleInstance");
+    EXPECT_THROW(first.getInputPorts()[0].connect(first.getSignals()[0]), CyclicReferenceException);
+    second.getInputPorts()[0].connect(first.getSignals()[0]);
+    EXPECT_THROW(first.getInputPorts()[0].connect(second.getSignals()[0]), CyclicReferenceException);
+    EXPECT_FALSE(first.getInputPorts()[0].getSignal().assigned());
 }
 
 TEST_F(ProcessingFbTest, RemovedWhileDataFlows)
