@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2025 openDAQ d.o.o.
+ * Copyright 2022-2026 openDAQ d.o.o.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,101 +13,53 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #pragma once
-#include <ref_fb_module/common.h>
-#include <opendaq/function_block_impl.h>
-#include <opendaq/data_packet_ptr.h>
-#include <opendaq/event_packet_ptr.h>
+#include <opendaq/packet_sink_fb_impl.h>
 #include <opendaq/time_reader.h>
+#include <ref_fb_module/common.h>
 
-#include "SFML/Window.hpp"
 #include "SFML/Graphics.hpp"
+#include "SFML/Window.hpp"
 
+#include <memory>
+#include <string>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
 
 namespace VideoPlayer
 {
 
-template<typename T>
-class LatestBox
+// Shows the newest image of a binary signal, whose unit names the format, in a window with the image's time
+class VideoPlayerFbImpl final : public PacketSinkFb<>
 {
 public:
-
-    LatestBox()
-        : isNewValue(false)
-    {
-    }
-
-    void update(T value)
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        lastValue = std::move(value);
-        isNewValue = true;
-    }
-
-    bool tryGetLastValue(T& value)
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!isNewValue)
-            return false;
-
-        value = lastValue;
-        isNewValue = false;
-        return true;
-    }
-
-private:
-    T lastValue;
-    bool isNewValue;
-    mutable std::mutex mutex;
-};
-
-class VideoPlayerFbImpl final : public FunctionBlock
-{
-public:
-    explicit VideoPlayerFbImpl(const ModuleInfoPtr& moduleInfo,
-                               const ContextPtr& ctx, 
-                               const ComponentPtr& parent, 
-                               const StringPtr& localId, 
-                               const PropertyObjectPtr& config);
+    explicit VideoPlayerFbImpl(const FbArgs& args);
 
     static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
 
-    void onPacketReceived(const InputPortPtr& port) override;
-    void handleDataPacket(const DataPacketPtr& packet);
-    void handleEventPacket(const EventPacketPtr& packet);
-
 private:
-    void initProperties();
-    void initInputPorts();
-    void startRender();
-    bool closeWindow();
+    void configure(PacketSinkSetup& setup) override;
+    void receive(const PacketInput& input, const DataPacketPtr& packet) override;
 
-    void updateTimestamp(const DataPacketPtr& domainPacket);
+    void openWindow();
+    bool drawFrame();
+    void draw(const DataPacketPtr& packet);
+    void closeWindow();
+    std::string timeOf(const DataPacketPtr& packet);
 
-    InputPortConfigPtr videoInputPort;
+    // Guarded by the block's lock
+    DataPacketPtr newest;  // not drawn yet
+    bool open = false;
+    bool openedOnce = false;
+
+    // Used only on the main loop
     TimeReaderBase timeReader;
-
     std::unique_ptr<sf::RenderWindow> window;
     sf::Texture texture;
     sf::Sprite sprite;
-
-    // For rendering timestamps
     sf::Font font;
     sf::Text timestampText;
-
-    LatestBox<DataPacketPtr> lastPacket;
 };
-
-OPENDAQ_DECLARE_CLASS_FACTORY_WITH_INTERFACE(
-    INTERNAL_FACTORY, VideoPlayerFb, IFunctionBlock,
-    IContext*, context,
-    IString*, parentGlobalId,
-    IString*, localId,
-    IPropertyObject*, config
-);
 
 }
 

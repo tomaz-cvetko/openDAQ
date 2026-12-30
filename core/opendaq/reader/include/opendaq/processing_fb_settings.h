@@ -30,7 +30,7 @@
 
 BEGIN_NAMESPACE_OPENDAQ
 
-// Experimental: part of ProcessingFb, see processing_fb_impl.h
+// Experimental: part of ProcessingFb and PacketSinkFb, see processing_fb_impl.h and packet_sink_fb_impl.h
 
 struct FbArgs
 {
@@ -46,11 +46,14 @@ inline FunctionBlockTypePtr makeFbType(const std::string& id,
                                        const std::string& description,
                                        FunctionBlockInputPolicy inputPolicy,
                                        const ModuleInfoPtr& moduleInfo,
-                                       const StringPtr& commonSettingsTypeId = nullptr)
+                                       const StringPtr& commonSettingsTypeId = nullptr,
+                                       const PropertyObjectPtr& defaultConfig = nullptr)
 {
     const auto builder = FunctionBlockTypeBuilder().setId(id).setName(name).setDescription(description).setInputPolicy(inputPolicy);
     if (commonSettingsTypeId.assigned())
         builder.setCommonSettingsTypeId(commonSettingsTypeId);
+    if (defaultConfig.assigned())
+        builder.setDefaultConfig(defaultConfig);
     const FunctionBlockTypePtr type = builder.build();
     if (moduleInfo.assigned())
         checkErrorInfo(type.asPtr<IComponentTypePrivate>(true)->setModuleInfo(moduleInfo));

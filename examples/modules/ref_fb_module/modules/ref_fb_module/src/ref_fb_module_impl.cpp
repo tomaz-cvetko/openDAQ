@@ -89,7 +89,7 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
     }
     if (id == VideoPlayer::VideoPlayerFbImpl::CreateType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, VideoPlayer::VideoPlayerFbImpl>(moduleInfo, context, parent, localId, config);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, VideoPlayer::VideoPlayerFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
 #endif

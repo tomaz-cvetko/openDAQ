@@ -1,225 +1,150 @@
-#include <ref_fb_module/video_player_fb_impl.h>
-#include <ref_fb_module/arial.ttf.h>
-#include <iomanip>
-#include <opendaq/work_factory.h>
-#include <opendaq/event_packet_params.h>
 #include <coreobjects/callable_info_factory.h>
-#include <opendaq/component_type_private.h>
+#include <opendaq/work_factory.h>
+#include <ref_fb_module/arial.ttf.h>
+#include <ref_fb_module/video_player_fb_impl.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
 
 namespace VideoPlayer
 {
 
-VideoPlayerFbImpl::VideoPlayerFbImpl(const ModuleInfoPtr& moduleInfo,
-                                     const ContextPtr& ctx, 
-                                     const ComponentPtr& parent, 
-                                     const StringPtr& localId,
-                                     const PropertyObjectPtr& config)
-    : FunctionBlock(CreateType(moduleInfo), ctx, parent, localId)
-    , texture()
+VideoPlayerFbImpl::VideoPlayerFbImpl(const FbArgs& args)
+    : PacketSinkFb(CreateType(args.moduleInfo), args, {"VideoIp"})
     , sprite(texture)
     , font(ARIAL_TTF, sizeof(ARIAL_TTF))
     , timestampText(font)
 {
     if (!context.getScheduler().isMainLoopSet())
-       DAQ_THROW_EXCEPTION(InvalidStateException, "Main loop is not set in the scheduler. Video player requires main loop for rendering.");
+        DAQ_THROW_EXCEPTION(InvalidStateException, "Main loop is not set in the scheduler. Video player requires main loop for rendering.");
 
-    initComponentStatus();
-    initProperties();
-    initInputPorts();
+    objPtr.addProperty(FunctionPropertyBuilder("OpenWindow", ProcedureInfo()).setReadOnly(true).build());
+    objPtr.asPtr<IPropertyObjectProtected>(true).setProtectedPropertyValue("OpenWindow", Procedure([this]
+    {
+        auto lock = getRecursiveConfigLock2();
+        openWindow();
+    }));
 
     timestampText.setCharacterSize(24);
     timestampText.setFillColor(sf::Color::White);
     timestampText.setOutlineColor(sf::Color::Black);
     timestampText.setOutlineThickness(2);
+    timestampText.setPosition({5.0f, 5.0f});
 }
 
 FunctionBlockTypePtr VideoPlayerFbImpl::CreateType(const ModuleInfoPtr& moduleInfo)
 {
-    auto fbType = FunctionBlockType("RefFBModuleVideoPlayer",
-                                    "Video Player",
-                                    "Video playback and visualization"
-    );
-
-    checkErrorInfo(fbType.asPtr<IComponentTypePrivate>(true)->setModuleInfo(moduleInfo));
-
-    return fbType;
+    return makeFbType("RefFBModuleVideoPlayer",
+                      "Video Player",
+                      "Video playback and visualization",
+                      FunctionBlockInputPolicy::Fixed,
+                      moduleInfo);
 }
 
-void VideoPlayerFbImpl::initProperties()
+void VideoPlayerFbImpl::configure(PacketSinkSetup& setup)
 {
-    objPtr.addProperty(FunctionPropertyBuilder("OpenWindow", ProcedureInfo()).setReadOnly(true).build());
-    objPtr.asPtr<IPropertyObjectProtected>(true).setProtectedPropertyValue("OpenWindow", Procedure([this]
-    {
-        startRender();
-    }));
+    const auto input = setup.inputs()[0].descriptor;
+    if (input.getSampleType() != SampleType::Binary)
+        return setup.reject(0, "the samples must be binary");
+
+    static constexpr std::array formats{"jpeg", "png", "bmp", "targa", "hdr"};
+    std::string format = input.getUnit().assigned() ? input.getUnit().getSymbol() : String("");
+    std::transform(format.begin(), format.end(), format.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (std::find(formats.begin(), formats.end(), format) == formats.end())
+        return setup.reject(0, fmt::format("the unit \"{}\" is not a supported image format", format));
+
+    if (!openedOnce)
+        openWindow();
 }
 
-void VideoPlayerFbImpl::initInputPorts()
+void VideoPlayerFbImpl::receive(const PacketInput& /*input*/, const DataPacketPtr& packet)
 {
-    videoInputPort = createAndAddInputPort("VideoIp", PacketReadyNotification::Scheduler);
-    videoInputPort.setActive(false);
+    if (open)
+        newest = packet;
 }
 
-void VideoPlayerFbImpl::updateTimestamp(const DataPacketPtr& domainPacket)
+void VideoPlayerFbImpl::openWindow()
 {
-    if (domainPacket.assigned() && domainPacket.getSampleCount())
-    {
-        std::chrono::system_clock::time_point timePoint;
-        if (timeReader.transform(domainPacket.getData(), &timePoint, 1, domainPacket.getDataDescriptor()))
-        {
-            std::time_t t = std::chrono::system_clock::to_time_t(timePoint);
-            std::tm tm = *std::localtime(&t);
-            std::ostringstream oss;
-            oss << std::put_time(&tm, "%Y-%m-%d %H:%M:%S");
-            std::string timeStr = oss.str();
-
-            timestampText.setString(timeStr);
-            return;
-        }
-    }
-    timestampText.setString("No timestamp available");
-}
-
-bool VideoPlayerFbImpl::closeWindow()
-{
-    window->close();
-    videoInputPort.setActive(false);
-    return false;
-}
-
-void VideoPlayerFbImpl::startRender()
-{
-    if (window && window->isOpen())
+    if (open)
         return;
-    
-    window.reset();
-    videoInputPort.setActive(true);
-    
-    auto scheduler = context.getScheduler();
-    auto thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>();
-
-    scheduler.scheduleWorkOnMainLoop(WorkRepetitive([this, thisWeakRef = thisWeakRef]
+    open = true;
+    openedOnce = true;
+    context.getScheduler().scheduleWorkOnMainLoop(WorkRepetitive([this, thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>()]
     {
         const auto thisFb = thisWeakRef.getRef();
-        if (!thisFb.assigned())
-            return false;
-
-        if (window)
-        {
-            if (!window->isOpen())
-                return false;
-
-            while (auto event = window->pollEvent())
-            {
-                if (event->is<sf::Event::Closed>())
-                    return closeWindow();
-            }
-        }
-
-        DataPacketPtr packet;
-        if (!lastPacket.tryGetLastValue(packet))
-            return true;
-
-        const SizeT pictureSize = packet.getRawDataSize();
-        const uint8_t* pictureData = static_cast<const uint8_t*>(packet.getData());
-
-        if (!texture.loadFromMemory(pictureData, pictureSize))
-        {
-            closeWindow();
-            DAQ_THROW_EXCEPTION(InvalidOperationException, "Failed to load image from memory");
-        }
-
-        if (!window)
-            window = std::make_unique<sf::RenderWindow>(sf::VideoMode(texture.getSize()), "Video Playback");
-
-        updateTimestamp(packet.getDomainPacket());
-        timestampText.setPosition({5.0f,5.0f});
-
-        sprite.setTexture(texture, true);
-        
-        window->clear(sf::Color::Black);
-        window->draw(sprite);
-        window->draw(timestampText);
-        window->display();
-
-        return true;
+        return thisFb.assigned() && drawFrame();
     }));
 }
 
-void VideoPlayerFbImpl::onPacketReceived(const InputPortPtr& port)
+// The window opens with the first image, in its size
+bool VideoPlayerFbImpl::drawFrame()
 {
-    auto lock = this->getAcquisitionLock();
-    auto packets = port.getConnection().dequeueAll();
-    for (const auto& packet : packets)
+    if (window)
+        while (const auto event = window->pollEvent())
+            if (event->is<sf::Event::Closed>())
+            {
+                closeWindow();
+                return false;
+            }
+
+    DataPacketPtr packet;
     {
-        switch (packet.getType())
-        {
-            case PacketType::None:
-                LOG_W("Packet type None");
-                break;
-            case PacketType::Data:
-                handleDataPacket(packet.asPtr<IDataPacket>(true));
-                break;
-            case PacketType::Event:
-                handleEventPacket(packet.asPtr<IEventPacket>(true));
-                break;
-        }
+        auto lock = getAcquisitionLock2();
+        std::swap(packet, newest);
     }
+    if (packet.assigned())
+        draw(packet);
+    return true;
 }
 
-void VideoPlayerFbImpl::handleDataPacket(const DataPacketPtr& packet)
+void VideoPlayerFbImpl::draw(const DataPacketPtr& packet)
 {
-    lastPacket.update(packet);
-}
-
-void VideoPlayerFbImpl::handleEventPacket(const EventPacketPtr& packet)
-{
-    auto params = packet.getParameters();
-    if (!params.hasKey(event_packet_param::DATA_DESCRIPTOR))
+    const bool loaded = texture.loadFromMemory(packet.getData(), packet.getDataSize());
+    {
+        auto lock = getRecursiveConfigLock2();
+        showWarning(loaded ? "" : "An image could not be decoded");
+    }
+    if (!loaded)
         return;
 
-    try
-    {
-        auto descriptor = params.get(event_packet_param::DATA_DESCRIPTOR).asPtr<IDataDescriptor>();
-
-        if (descriptor.getSampleType() != SampleType::Binary)
-            DAQ_THROW_EXCEPTION(InvalidParameterException, "Video player requires binary data descriptor");
-
-        std::string frameFormat = descriptor.getUnit().getSymbol();
-        std::transform(frameFormat.begin(), frameFormat.end(), frameFormat.begin(), ::tolower);
-
-        if (frameFormat != "jpeg" &&
-            frameFormat != "png" &&
-            frameFormat != "bmp" &&
-            frameFormat != "targa" &&
-            frameFormat != "hdr")
-        {
-            DAQ_THROW_EXCEPTION(InvalidParameterException, "Video player does not support '{}' data descriptor", frameFormat);
-        }
-        auto scheduler = context.getScheduler();
-        auto thisWeakRef = this->template getWeakRefInternal<IFunctionBlock>();
-
-        videoInputPort.setActive(true);
-        setComponentStatus(ComponentStatus::Ok);
-
-        scheduler.scheduleWorkOnMainLoop(Work([this, thisWeakRef = std::move(thisWeakRef)]
-        {   
-            const auto thisFb = thisWeakRef.getRef();
-            if (!thisFb.assigned())
-                return;
-
-            if (!window)
-                startRender();
-        }));
-    }
-    catch (const std::exception& e)
-    {
-        videoInputPort.setActive(false);
-        setComponentStatusWithMessage(ComponentStatus::Error, e.what());
-    }
+    if (!window)
+        window = std::make_unique<sf::RenderWindow>(sf::VideoMode(texture.getSize()), "Video Playback");
+    sprite.setTexture(texture, true);
+    timestampText.setString(timeOf(packet));
+    window->clear(sf::Color::Black);
+    window->draw(sprite);
+    window->draw(timestampText);
+    window->display();
 }
 
-} // namespace VideoPlayer
+void VideoPlayerFbImpl::closeWindow()
+{
+    window.reset();
+    auto lock = getAcquisitionLock2();
+    open = false;
+    newest.release();
+}
+
+std::string VideoPlayerFbImpl::timeOf(const DataPacketPtr& packet)
+{
+    const auto domainPacket = packet.getDomainPacket();
+    std::chrono::system_clock::time_point timePoint;
+    if (!domainPacket.assigned() || domainPacket.getSampleCount() == 0 ||
+        !timeReader.transform(domainPacket.getData(), &timePoint, 1, domainPacket.getDataDescriptor()))
+        return "No timestamp available";
+
+    const std::time_t time = std::chrono::system_clock::to_time_t(timePoint);
+    std::ostringstream text;
+    text << std::put_time(std::localtime(&time), "%Y-%m-%d %H:%M:%S");
+    return text.str();
+}
+
+}
+
 END_NAMESPACE_REF_FB_MODULE
