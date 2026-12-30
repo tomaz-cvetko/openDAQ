@@ -13,15 +13,27 @@ BEGIN_NAMESPACE_OPENDAQ
 
 using RefCheckDict = std::unordered_set<FunctionBlockPtr, ObjectPtrHash<IFunctionBlock>, ObjectPtrEqualTo<IFunctionBlock>>;
 
+// The listener is the function block, unless a reader reads the port for it
+static FunctionBlockPtr findFunctionBlock(const InputPortPtr& inputPort)
+{
+    const auto listener = inputPort.asPtr<IInputPortConfig>(true).getListener();
+    if (!listener.assigned())
+        return nullptr;
+
+    if (auto functionBlock = listener.asPtrOrNull<IFunctionBlock>(true); functionBlock.assigned())
+        return functionBlock;
+
+    for (auto parent = inputPort.getParent(); parent.assigned(); parent = parent.getParent())
+        if (auto functionBlock = parent.asPtrOrNull<IFunctionBlock>(true); functionBlock.assigned())
+            return functionBlock;
+
+    return nullptr;
+}
+
 static bool checkCyclicReferenceRecursive(const SignalPtr& targetSignal, 
-                                          const InputPortNotificationsPtr& listener,
+                                          const FunctionBlockPtr& functionBlock,
                                           RefCheckDict& visitedFunctionBlocks)
 {
-    if (!listener.assigned())
-        return false;
-
-    // Try to cast the component to a function block
-    const auto functionBlock = listener.asPtrOrNull<IFunctionBlock>(true);
     if (!functionBlock.assigned())
         return false;
 
@@ -52,8 +64,7 @@ static bool checkCyclicReferenceRecursive(const SignalPtr& targetSignal,
             if (!inputPort.assigned())
                 continue;
 
-            const auto innerListener = inputPort.asPtr<IInputPortConfig>(true).getListener();
-            if (checkCyclicReferenceRecursive(targetSignal, innerListener, visitedFunctionBlocks))
+            if (checkCyclicReferenceRecursive(targetSignal, findFunctionBlock(inputPort), visitedFunctionBlocks))
                 return true; // Cycle detected
         }
     }
@@ -72,14 +83,11 @@ ErrCode daqHasCyclicReferenceIfConnected(ISignal* signal, IInputPort* inputPort,
         const SignalPtr signalPtr = SignalPtr::Borrow(signal);
         const InputPortPtr inputPortPtr = InputPortPtr::Borrow(inputPort);
 
-        // Get the listener of the input port (should be a function block)
-        const auto listener = inputPortPtr.asPtr<IInputPortConfig>(true).getListener();
-
         // Use a set to track visited components to prevent infinite loops
         RefCheckDict visitedFunctionBlocks;
 
         // Check for cyclic reference starting from the parent component
-        *cyclicReference = checkCyclicReferenceRecursive(signalPtr, listener, visitedFunctionBlocks);
+        *cyclicReference = checkCyclicReferenceRecursive(signalPtr, findFunctionBlock(inputPortPtr), visitedFunctionBlocks);
     });
 }
 
