@@ -285,9 +285,7 @@ public:
                        args,
                        {"Input"},
                        {"Output"},
-                       FbReading{SampleType::Undefined,
-                                 false,
-                                 [](const DataDescriptorPtr& value) { return value.getSampleType() != SampleType::Int8; }})
+                       FbReading{SampleType::Undefined})
     {
     }
 
@@ -295,7 +293,9 @@ private:
     void configure(FbSetup& setup) override
     {
         type = setup.inputs()[0].descriptor.getSampleType();
-        setup.setOutput(0, float64());
+        if (type == SampleType::Int8)
+            return setup.reject(0, "8-bit integers are not supported");
+        setup.setOutput(type == SampleType::Int16 ? 1 : 0, float64());
         setup.setWindow(2, 1);
     }
 
@@ -1688,7 +1688,20 @@ TEST_F(ProcessingFbTest, RefusedInputsSayWhy)
     Source small(context, "small", number(SampleType::Int8).build());
     fb.getInputPorts()[0].connect(small.value);
     wait();
-    EXPECT_EQ(message(fb), "Input: the block does not accept this signal");
+    EXPECT_EQ(message(fb), "Input: 8-bit integers are not supported");
+    Source array(context, "array", number(SampleType::Float32).setDimensions(List<IDimension>(Dimension(LinearDimensionRule(1, 0, 2)))).build());
+    fb.getInputPorts()[0].connect(array.value);
+    wait();
+    EXPECT_EQ(message(fb), "Input: arrays are not supported");
+}
+
+TEST_F(ProcessingFbTest, WrongOutputIndexNamesTheOutput)
+{
+    const auto fb = create<OwnTypeFb>();
+    Source source(context, "s", number(SampleType::Int16).build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(message(fb), "configure set output index 1; number of outputs: 1");
 }
 
 TEST_F(ProcessingFbTest, RemovedWhileDataFlows)

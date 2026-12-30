@@ -35,13 +35,12 @@
 
 BEGIN_NAMESPACE_OPENDAQ
 
-// Which inputs the block accepts and the type it reads them in
+// What the base can read for the block, and the type it reads it in. Other conditions go through FbSetup::reject
 struct FbReading
 {
     // Numbers are converted to this type. Undefined reads every input in its own type, also structs and complex numbers
     SampleType type = SampleType::Float64;
     bool arrays = false;  // also accept samples with dimensions
-    std::function<bool(const DataDescriptorPtr&)> accepts;  // a further condition on the value descriptor
 };
 
 // What the block decides from its inputs' descriptors and its settings
@@ -57,7 +56,12 @@ public:
     const std::vector<Input>& inputs() const { return inputList; }
     const DataDescriptorPtr& domain() const { return domainDescriptor; }
 
-    void setOutput(SizeT index, const DataDescriptorPtr& descriptor) { outputs.at(index) = descriptor; }
+    void setOutput(SizeT index, const DataDescriptorPtr& descriptor)
+    {
+        if (index >= outputs.size())
+            throw std::out_of_range(fmt::format("configure set output index {}; number of outputs: {}", index, outputs.size()));
+        outputs[index] = descriptor;
+    }
 
     // One output sample per `size` input samples, every `hop` input samples. Default: 1 and 1
     void setWindow(SizeT size, SizeT hop = 0)
@@ -324,7 +328,7 @@ private:
         const auto dimensions = descriptor.getDimensions();
         if (!reading.arrays && dimensions.assigned() && dimensions.getCount() != 0)
             return "arrays are not supported";
-        return reading.accepts && !reading.accepts(descriptor) ? "the block does not accept this signal" : "";
+        return "";
     }
 
     static SizeT elementCount(const DataDescriptorPtr& descriptor)
