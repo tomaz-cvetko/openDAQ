@@ -84,7 +84,7 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
 #ifdef OPENDAQ_ENABLE_RENDERER
     if (id == Renderer::RendererFbImpl::CreateType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Renderer::RendererFbImpl>(moduleInfo, context, parent, localId, config);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Renderer::RendererFbImpl>(FbArgs{moduleInfo, context, parent, localId}, config);
         return fb;
     }
     if (id == VideoPlayer::VideoPlayerFbImpl::CreateType(moduleInfo).getId())

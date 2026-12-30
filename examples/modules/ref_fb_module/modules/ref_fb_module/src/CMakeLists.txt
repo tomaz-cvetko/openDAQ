@@ -35,6 +35,8 @@ set(SRC_Srcs module_dll.cpp
 if (DAQMODULES_REF_FB_MODULE_ENABLE_RENDERER)
     message(STATUS "Renderer function block enabled") 
     set(SRC_Include ${SRC_Include} renderer_fb_impl.h
+                                   renderer_settings.h
+                                   renderer_view.h
                                    video_player_fb_impl.h
                                    polyline.h
                                    polyline_impl.h
@@ -42,6 +44,7 @@ if (DAQMODULES_REF_FB_MODULE_ENABLE_RENDERER)
                                    polyline_impl_line.h)
                                    
     set(SRC_Srcs ${SRC_Srcs} renderer_fb_impl.cpp
+                             renderer_view.cpp
                              video_player_fb_impl.cpp
                              polyline.cpp
                              polyline_impl.cpp
@@ -78,9 +81,12 @@ set(MODULE_FILES ${MODULE_HEADERS_DIR}/ref_fb_module_common.h
 
 if (DAQMODULES_REF_FB_MODULE_ENABLE_RENDERER)
     set(MODULE_FILES ${MODULE_FILES} ${MODULE_HEADERS_DIR}/renderer_fb_impl.h
+                                     ${MODULE_HEADERS_DIR}/renderer_settings.h
+                                     ${MODULE_HEADERS_DIR}/renderer_view.h
                                      ${MODULE_HEADERS_DIR}/video_player_fb_impl.h
                                      ${MODULE_BINARY_HEADER_DIR}/arial.ttf.h
                                      renderer_fb_impl.cpp
+                                     renderer_view.cpp
                                      video_player_fb_impl.cpp
     )
 
@@ -108,7 +114,7 @@ opendaq_target_pch(${LIB_NAME} <opendaq/opendaq.h>)
 
 # Both include the generated arial.ttf.h, which defines its array without an include
 # guard, so they cannot share a translation unit.
-set_source_files_properties(renderer_fb_impl.cpp video_player_fb_impl.cpp
+set_source_files_properties(renderer_view.cpp video_player_fb_impl.cpp
                             PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
 )
 opendaq_target_unity_libs(${LIB_NAME} BATCH_SIZE 4)
