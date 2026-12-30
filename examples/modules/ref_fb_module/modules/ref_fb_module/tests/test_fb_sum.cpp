@@ -486,3 +486,32 @@ TEST_F(SumTest, NoOutputDescriptorBeforeAnInput)
     flush();
     ASSERT_TRUE(fb.getSignals()[0].getDescriptor().assigned());
 }
+
+TEST_F(SumTest, ValueRangeIsTheSumOrNone)
+{
+    const auto ranged = [](Float low, Float high)
+    { return DataDescriptorBuilder().setSampleType(SampleType::Float64).setValueRange(Range(low, high)).build(); };
+    validSignals[0].setDescriptor(ranged(-1, 2));
+    validSignals[1].setDescriptor(ranged(-10, 20));
+    fb.getInputPorts()[0].connect(validSignals[0]);
+    fb.getInputPorts()[1].connect(validSignals[1]);
+    flush();
+    ASSERT_EQ(fb.getSignals()[0].getDescriptor().getValueRange(), Range(-11, 22));
+
+    fb.getInputPorts()[2].connect(validSignals[2]);
+    flush();
+    ASSERT_FALSE(fb.getSignals()[0].getDescriptor().getValueRange().assigned());
+}
+
+TEST_F(SumTest, AnotherUnitIsLeftOutAndNamed)
+{
+    const auto in = [](const char* unit) { return DataDescriptorBuilder().setSampleType(SampleType::Float64).setUnit(Unit(unit)).build(); };
+    validSignals[0].setDescriptor(in("V"));
+    validSignals[1].setDescriptor(in("A"));
+    fb.getInputPorts()[0].connect(validSignals[0]);
+    fb.getInputPorts()[1].connect(validSignals[1]);
+    flush();
+    ASSERT_EQ(fb.getStatusContainer().getStatus("ComponentStatus"), ComponentStatus::Warning);
+    ASSERT_EQ(fb.getStatusContainer().getStatusMessage("ComponentStatus"), "SumPort_2: another unit than the first input");
+    ASSERT_EQ(fb.getSignals()[0].getDescriptor().getUnit(), Unit("V"));
+}

@@ -64,7 +64,7 @@ DictPtr<IString, IFunctionBlockType> RefFBModule::onGetAvailableFunctionBlockTyp
     const auto typePowerReader = PowerReader::PowerReaderFbImpl::CreateType(moduleInfo);
     types.set(typePowerReader.getId(), typePowerReader);
 
-    const auto typeSumReader = SumReader::SumReaderFbImpl::CreateType();
+    const auto typeSumReader = SumReader::SumReaderFbImpl::CreateType(moduleInfo);
     types.set(typeSumReader.getId(), typeSumReader);
 
     const auto typeStructDecoder = StructDecoder::StructDecoderFbImpl::CreateType(moduleInfo);
@@ -120,12 +120,12 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
     }
     if (id == PowerReader::PowerReaderFbImpl::CreateType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, PowerReader::PowerReaderFbImpl>(moduleInfo, context, parent, localId);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, PowerReader::PowerReaderFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
-    if (id == SumReader::SumReaderFbImpl::CreateType().getId())
+    if (id == SumReader::SumReaderFbImpl::CreateType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, SumReader::SumReaderFbImpl>(context, parent, localId, config);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, SumReader::SumReaderFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
     if (id == StructDecoder::StructDecoderFbImpl::CreateType(moduleInfo).getId())

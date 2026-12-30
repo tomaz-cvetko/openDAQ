@@ -1,88 +1,69 @@
-#include <opendaq/data_descriptor_factory.h>
-#include <opendaq/packet_factory.h>
 #include <opendaq/range_factory.h>
 #include <ref_fb_module/sum_reader_fb_impl.h>
+
+#include <algorithm>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
 
 namespace SumReader
 {
 
-SumReaderFbImpl::SumReaderFbImpl(const ContextPtr& ctx, const ComponentPtr& parent, const StringPtr& localId, const PropertyObjectPtr&)
-    : ReaderFbBase(CreateType(), ctx, parent, localId)
+SumReaderFbImpl::SumReaderFbImpl(const FbArgs& args)
+    : ProcessingFb(CreateType(args.moduleInfo), args, {"SumPort"}, {"Sum"})
 {
-    sumSignal = createAndAddSignal("Sum");
-    sumSignal.setName("Sum");
-    sumDomainSignal = createAndAddSignal("SumDomain", nullptr, false);
-    sumDomainSignal.setName("SumDomain");
-    sumSignal.setDomainSignal(sumDomainSignal);
-
-    params.setValueReadType(SampleType::Float64);
-    params.setErrorPolicy(MultiReader2ErrorPolicy::Exclude);  // a rejected or unalignable input is set aside
-    createReader();
-    addFreePort("SumPort");
 }
 
-FunctionBlockTypePtr SumReaderFbImpl::CreateType()
+FunctionBlockTypePtr SumReaderFbImpl::CreateType(const ModuleInfoPtr& moduleInfo)
 {
-    return FunctionBlockType("RefFBModuleSumReader", "Sum with reader", "Calculates equal-rate signal sum using multi reader");
+    return makeFbType("RefFBModuleSumReader",
+                      "Sum with reader",
+                      "Calculates equal-rate signal sum using multi reader",
+                      FunctionBlockInputPolicy::OneAlwaysEmpty,
+                      moduleInfo);
 }
 
-bool SumReaderFbImpl::accepts(const ComponentPtr&, const DataDescriptorPtr& descriptor)
+void SumReaderFbImpl::configure(FbSetup& setup)
 {
-    return scalarNumeric(descriptor) && (!referenceUnit.assigned() || descriptor.getUnit() == referenceUnit);
-}
-
-// The main input sets the unit; when it moves, every input is judged again. With no main input, as when no input is
-// healthy, every unit is accepted until one is
-bool SumReaderFbImpl::onChanges(const MultiReader2StatusPtr& status)
-{
-    const auto main = status.getMainInput();
-    const UnitPtr unit = main.assigned() ? status.getInputStatus(main).getDescriptor().getUnit() : nullptr;
-    return std::exchange(referenceUnit, unit) != unit;
-}
-
-void SumReaderFbImpl::rebuildOutputDescriptor()
-{
+    DataDescriptorPtr first;
     double low = 0;
     double high = 0;
-    for (const auto& descriptor : descriptors)
+    bool haveRange = true;
+    for (SizeT i = 0; i < setup.inputs().size(); ++i)
     {
+        const auto descriptor = setup.inputs()[i].descriptor;
         if (!descriptor.assigned())
             continue;
-        if (const auto range = descriptor.getValueRange(); range.assigned())
+        if (!first.assigned())
+            first = descriptor;
+        if (descriptor.getUnit() != first.getUnit())
+        {
+            setup.reject(i, "another unit than the first input");
+            continue;
+        }
+        const auto range = descriptor.getValueRange();
+        haveRange = haveRange && range.assigned();
+        if (haveRange)
         {
             low += range.getLowValue().getFloatValue();
             high += range.getHighValue().getFloatValue();
         }
     }
-    const auto descriptor = DataDescriptorBuilder()
-                                .setSampleType(SampleType::Float64)
-                                .setUnit(referenceUnit)
-                                .setValueRange(std::fabs(low - high) > 1e-9 ? Range(low, high) : Range(-10, 10))
-                                .build();
-    if (sumSignal.getDescriptor() != descriptor)
-        sumSignal.setDescriptor(descriptor);
-    if (outputDomain.assigned() && sumDomainSignal.getDescriptor() != outputDomain)
-        sumDomainSignal.setDescriptor(outputDomain);
+    setup.setOutput(0,
+                    DataDescriptorBuilder()
+                        .setSampleType(SampleType::Float64)
+                        .setUnit(first.getUnit())
+                        .setValueRange(haveRange ? Range(low, high) : nullptr)
+                        .build());
 }
 
-void SumReaderFbImpl::processAndSend(SizeT count, Int packetOffset)
+void SumReaderFbImpl::process(const FbSamples& samples)
 {
-    const auto domainPacket = DataPacket(sumDomainSignal.getDescriptor(), count, packetOffset);
-    const auto valuePacket = DataPacketWithDomain(domainPacket, sumSignal.getDescriptor(), count);
-    auto* sum = static_cast<double*>(valuePacket.getRawData());
-    std::fill_n(sum, count, 0.0);
-    for (const void* buffer : buffers)
-    {
-        if (!buffer)
-            continue;
-        const auto* values = static_cast<const double*>(buffer);
-        for (SizeT i = 0; i < count; ++i)
-            sum[i] += values[i];
-    }
-    sumDomainSignal.sendPacket(domainPacket);
-    sumSignal.sendPacket(valuePacket);
+    double* sum = samples.output();
+    std::fill_n(sum, samples.count(), 0.0);
+    for (SizeT slot = 0; slot < samples.inputCount(); ++slot)
+        if (const double* values = samples.input(slot))
+            for (SizeT i = 0; i < samples.count(); ++i)
+                sum[i] += values[i];
 }
 
 }
