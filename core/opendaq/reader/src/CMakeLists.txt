@@ -143,6 +143,7 @@ function(create_component_source_groups_${BASE_NAME})
     )
     
     source_group("reader//processing_fb" FILES 
+        ${SDK_HEADERS_DIR}/base_fb_impl.h
         ${SDK_HEADERS_DIR}/processing_fb_impl.h
         ${SDK_HEADERS_DIR}/processing_fb_settings.h
         ${SDK_HEADERS_DIR}/common_settings_fb_impl.h
@@ -189,6 +190,7 @@ set(SRC_PublicHeaders_Component
     multi_reader2_params.h
     multi_reader2_input_status.h
     multi_reader2_status.h
+    base_fb_impl.h
     processing_fb_impl.h
     processing_fb_settings.h
     common_settings_fb_impl.h

@@ -15,18 +15,13 @@
  */
 #pragma once
 #include <coretypes/function_factory.h>
-#include <opendaq/data_descriptor_factory.h>
-#include <opendaq/data_rule_factory.h>
-#include <opendaq/function_block_impl.h>
+#include <opendaq/base_fb_impl.h>
 #include <opendaq/multi_reader2_factory.h>
-#include <opendaq/packet_factory.h>
-#include <opendaq/processing_fb_settings.h>
 #include <opendaq/search_filter_factory.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -44,7 +39,7 @@ struct FbReading
 };
 
 // What the block decides from its inputs' descriptors and its settings
-class FbSetup
+class FbSetup : public FbOutputSetup
 {
 public:
     struct Input
@@ -53,14 +48,15 @@ public:
         DataDescriptorPtr descriptor;  // null while the input is not read
     };
 
+    using FbOutputSetup::FbOutputSetup;
+
     const std::vector<Input>& inputs() const { return inputList; }
     const DataDescriptorPtr& domain() const { return domainDescriptor; }
 
-    void setOutput(SizeT index, const DataDescriptorPtr& descriptor)
+    // The time axis of the inputs for a free output, with explicit times
+    DataDescriptorPtr eventDomain() const
     {
-        if (index >= outputs.size())
-            throw std::out_of_range(fmt::format("configure set output index {}; number of outputs: {}", index, outputs.size()));
-        outputs[index] = descriptor;
+        return DataDescriptorBuilderCopy(domainDescriptor).setSampleType(SampleType::Int64).setRule(ExplicitDataRule()).build();
     }
 
     // One output sample per `size` input samples, every `hop` input samples. Default: 1 and 1
@@ -94,18 +90,13 @@ public:
         rejected.push_back(fmt::format("{}: {}", inputList[slot].port.getLocalId(), reason));
     }
 
-    // The block runs, with this text in its status until the next configure
-    void warn(const std::string& text) { warnings.push_back(text); }
-
 private:
     template <typename, typename, typename...>
     friend class ProcessingFb;
 
     std::vector<Input> inputList;
     DataDescriptorPtr domainDescriptor;
-    std::vector<DataDescriptorPtr> outputs;
     std::vector<std::string> rejected;
-    std::vector<std::string> warnings;
     SizeT window = 1;
     SizeT hop = 1;
     SizeT timeSample = 0;
@@ -138,7 +129,7 @@ public:
     // Values in one sample of the input: the product of its dimension sizes, 1 without dimensions
     SizeT elements(SizeT slot = 0) const { return elementCounts[slot]; }
 
-    // `count` samples of the output's own type
+    // `count` samples of the output's own type; null for a free output
     template <typename T = double>
     T* output(SizeT index = 0) const
     {
@@ -147,6 +138,10 @@ public:
 
     // Time of the first sample in the window, relative to the domain rule's start
     Int tick(SizeT row) const { return firstTick + static_cast<Int>(row) * rowTicks; }
+
+    // The same with the start, as the times of a free output with FbSetup::eventDomain
+    Int time(SizeT row) const { return ruleStart + tick(row); }
+
     SizeT inputCount() const { return in.size(); }
 
     // The block runs, with this text in its status until another warning, clearWarning or the next configure
@@ -162,6 +157,7 @@ private:
     bool first = true;
     Int firstTick = 0;
     Int rowTicks = 0;
+    Int ruleStart = 0;
     std::vector<const void*> in;
     std::vector<SizeT> sampleSizes;
     std::vector<SizeT> elementCounts;
@@ -172,54 +168,31 @@ private:
 // Experimental: the API may change between releases
 //
 // Reads the inputs, runs `process` on whole windows and sends the outputs. The type's input policy decides the ports:
-// OneAlwaysEmpty takes one id, the prefix of its ports; any other policy takes the ids of the fixed ports.
+// OneAlwaysEmpty takes one id, the prefix of its ports; any other policy takes the ids of the ports, which setInputs can change.
 // Without `reading` every input must be a scalar number, read as Float64
 //
-// `settings` are common to the blocks of a CommonSettingsFb, which then holds their properties; `own` are always declared on
-// the block itself. Properties without a member are added in `declare` or the constructor
+// The settings, statuses, free outputs and results from other threads are described at BaseFb
 template <typename TSettings = NoFbSettings, typename TOwnSettings = NoFbSettings, typename... Interfaces>
-class ProcessingFb : public FunctionBlockImpl<IFunctionBlock, Interfaces...>
+class ProcessingFb : public BaseFb<TSettings, TOwnSettings, Interfaces...>
 {
-public:
-    using Settings = TSettings;
-
-    void applyCommonSettings(const Settings& common)
-    {
-        auto lock = this->getRecursiveConfigLock2();
-        settings = common;
-        settingsApplied();
-    }
-
-    // For CommonSettingsFb: called with true when the block goes into error, with false when it leaves it or is removed
-    void setOnErrorChanged(std::function<void(bool)> callback) { onErrorChanged = std::move(callback); }
-
 protected:
-    using Impl = FunctionBlockImpl<IFunctionBlock, Interfaces...>;
+    using Super = BaseFb<TSettings, TOwnSettings, Interfaces...>;
 
     ProcessingFb(const FunctionBlockTypePtr& type,
                  const FbArgs& args,
-                 const std::vector<std::string>& inputIds,
-                 const std::vector<std::string>& outputIds,
+                 const std::vector<std::string>& inputIds = {},
+                 const std::vector<std::string>& outputIds = {},
                  const FbReading& reading = {})
-        : Impl(type, args.context, args.parent, args.localId)
+        : Super(type, args)
         , dynamicInputs(type.getInputPolicy() == FunctionBlockInputPolicy::OneAlwaysEmpty)
         , reading(std::make_shared<const FbReading>(reading))
-        , params(createParams(dynamicInputs, inputIds.size(), this->reading))
+        , params(createParams(dynamicInputs, this->reading))
     {
-        this->initComponentStatus();
-        const SettingsBinder bind(this->objPtr, [this] { onSettingsChanged(); });
-        if (!args.commonSettings)
-            settings.declare(bind);
-        own.declare(bind);
-        createOutputs(outputIds);
-
-        auto inputs = List<IComponent>();
+        this->setOutputs(outputIds);
         if (dynamicInputs)
             addFreePort(inputIds.at(0));
         else
-            for (const auto& id : inputIds)
-                inputs.pushBack(this->createAndAddInputPort(id, PacketReadyNotification::None));
-        params.setInputs(inputs);
+            this->setInputs(inputIds);
         createReader();
     }
 
@@ -239,21 +212,20 @@ protected:
         throw std::logic_error("A block that uses its own buffers must override provideBuffers");
     }
 
-    // Runs after `settings` or `own` changed, before configure and also while no input is read. For properties that depend on
-    // the settings. The constructor does not call it
-    virtual void settingsChanged()
+    // An override calls this one: the reader follows the ports
+    void inputsChanged(const std::vector<InputPortConfigPtr>& ports) override
     {
+        auto inputs = List<IComponent>();
+        for (const auto& port : ports)
+            inputs.pushBack(port);
+        params.setInputs(inputs);
+        // A single input never waits for another, so a source faster than its clock (a file replay) must not lose data
+        params.setAdditionalOptions(ports.size() == 1 ? Dict<IString, IBaseObject>({{"CriticalLimitSeconds", 0}}) : nullptr);
+        if (!reader.assigned())
+            return;
+        takeStatus(reader.configure(params));
+        restartWindows();
     }
-
-    // Writes a read-only property. Only from the functions the base calls: they hold the block's lock, which
-    // setProtectedPropertyValue would wait for
-    void setReadOnlyValue(const StringPtr& name, const BaseObjectPtr& value)
-    {
-        checkErrorInfo(this->objPtr.template asPtr<IPropertyObjectInternal>(true)->setProtectedPropertyValueNoLock(name, value));
-    }
-
-    Settings settings{};
-    TOwnSettings own{};
 
     void onConnected(const InputPortPtr& port) override
     {
@@ -267,8 +239,7 @@ protected:
     void removed() override
     {
         reader.release();
-        setFailing(false);
-        Impl::removed();
+        Super::removed();
     }
 
 private:
@@ -285,7 +256,7 @@ private:
 
     static constexpr SizeT defaultReadBytes = 65536 * sizeof(double);
 
-    static MultiReader2ParamsPtr createParams(bool dynamicInputs, SizeT inputCount, const std::shared_ptr<const FbReading>& reading)
+    static MultiReader2ParamsPtr createParams(bool dynamicInputs, const std::shared_ptr<const FbReading>& reading)
     {
         const auto params = MultiReader2Params();
         params.setValueReadType(reading->type);
@@ -293,9 +264,6 @@ private:
         params.setAcceptsDescriptor(Function(
             [reading](const ComponentPtr&, const DataDescriptorPtr& value, const DataDescriptorPtr&) -> bool
             { return whyRefused(value, *reading).empty(); }));
-        // A single input never waits for another, so a source faster than its clock (a file replay) must not lose data
-        if (!dynamicInputs && inputCount == 1)
-            params.setAdditionalOptions(Dict<IString, IBaseObject>({{"CriticalLimitSeconds", 0}}));
         return params;
     }
 
@@ -340,18 +308,6 @@ private:
         return count;
     }
 
-    void createOutputs(const std::vector<std::string>& ids)
-    {
-        if (ids.empty())
-            return;
-        domainSignal = this->createAndAddSignal(ids[0] + "Domain", nullptr, false);
-        for (const auto& id : ids)
-        {
-            outputs.push_back(this->createAndAddSignal(id));
-            outputs.back().setDomainSignal(domainSignal);
-        }
-    }
-
     void createReader()
     {
         reader = MultiReader2(params);
@@ -367,25 +323,6 @@ private:
         handle(reader.read(nullptr, nullptr, &count, 0, offset));
     }
 
-    void onSettingsChanged()
-    {
-        auto lock = this->getRecursiveConfigLock2();
-        settingsApplied();
-    }
-
-    void settingsApplied()
-    {
-        try
-        {
-            settingsChanged();
-        }
-        catch (const std::exception& e)
-        {
-            return fail(e.what());
-        }
-        reconfigure();
-    }
-
     // ---- reading
 
     void readAvailable()
@@ -394,7 +331,7 @@ private:
         while (reader.assigned())
         {
             SizeT count = reader.getAvailableCount();
-            const bool wanted = running && count > 0 && findTargets(count);
+            const bool wanted = this->isRunning() && count > 0 && findTargets(count);
             Int offset = 0;
             const MultiReader2StatusPtr status =
                 wanted ? reader.read(targets.data(), nullptr, &count, 0, offset) : reader.skipSamples(&count, 0, offset);
@@ -406,7 +343,7 @@ private:
             {
                 // Another refused signal is no change to the reader, but the reason can differ
                 if (lastStatus.getStatus() == ComponentStatus::Error)
-                    report();
+                    this->report();
                 return;
             }
         }
@@ -444,14 +381,14 @@ private:
         }
         catch (const std::exception& e)
         {
-            fail(e.what());
+            this->fail(e.what());
             return false;
         }
     }
 
     void feed(SizeT count, Int offset)
     {
-        if (!running)
+        if (!this->isRunning())
             return;
         if (!aligned)
         {
@@ -501,6 +438,7 @@ private:
         samples.hop = hop;
         samples.first = restarted;
         samples.firstTick = carriedTick;
+        samples.ruleStart = ruleStart;
         samples.rowTicks = inputDelta * static_cast<Int>(hop);
         for (SizeT i = 0; i < slots.size(); ++i)
         {
@@ -510,13 +448,14 @@ private:
         }
 
         DataPacketPtr domainPacket;
-        std::vector<DataPacketPtr> packets;
-        if (!outputs.empty())
-            domainPacket = DataPacket(domainSignal.getDescriptor(), rows, carriedTick + static_cast<Int>(timeSample) * inputDelta);
-        for (const auto& output : outputs)
+        if (const auto& domain = this->sharedDomainOutput(); domain.assigned())
+            domainPacket = DataPacket(domain.getDescriptor(), rows, carriedTick + static_cast<Int>(timeSample) * inputDelta);
+        std::vector<DataPacketPtr> packets(this->outputCount());
+        for (SizeT i = 0; i < packets.size(); ++i)
         {
-            packets.push_back(DataPacketWithDomain(domainPacket, output.getDescriptor(), rows));
-            samples.out.push_back(packets.back().getRawData());
+            if (!this->isFree(i))
+                packets[i] = DataPacketWithDomain(domainPacket, this->outputSignal(i).getDescriptor(), rows);
+            samples.out.push_back(packets[i].assigned() ? packets[i].getRawData() : nullptr);
         }
 
         try
@@ -525,20 +464,18 @@ private:
         }
         catch (const std::exception& e)
         {
-            fail(e.what());
+            this->fail(e.what());
             return false;
         }
         restarted = false;
 
         if (domainPacket.assigned())
-            domainSignal.sendPacket(domainPacket);
-        for (SizeT i = 0; i < outputs.size(); ++i)
-            outputs[i].sendPacket(packets[i]);
-        if (samples.warning.has_value() && *samples.warning != processWarning)
-        {
-            processWarning = *samples.warning;
-            report();
-        }
+            this->sharedDomainOutput().sendPacket(domainPacket);
+        for (SizeT i = 0; i < packets.size(); ++i)
+            if (packets[i].assigned())
+                this->outputSignal(i).sendPacket(packets[i]);
+        if (samples.warning.has_value())
+            this->showWarning(*samples.warning);
         return true;
     }
 
@@ -551,7 +488,12 @@ private:
         }
         if (!status.assigned())
             return;
+        takeStatus(status);
+        this->reconfigureNoLock();
+    }
 
+    void takeStatus(const MultiReader2StatusPtr& status)
+    {
         const auto inputs = status.getInputs();
         const bool valid = status.getStatus() != ComponentStatus::Error;
         bool restart = !valid || status.getResynchronized() || status.getDomainDescriptorChanged();
@@ -569,7 +511,6 @@ private:
         lastStatus = status;
         if (restart)
             restartWindows();
-        reconfigure();
     }
 
     void restartWindows()
@@ -580,38 +521,26 @@ private:
     }
 
     // Outputs keep their descriptors while no input is read, so a short dropout does not change them downstream
-    void reconfigure()
+    bool configureRun() override
     {
-        running = false;
-        if (!reader.assigned())
-            return;
-        setupWarnings.clear();
-        processWarning.clear();
-        FbSetup setup;
+        if (this->isInError())
+            restartWindows();
+        FbSetup setup(this->fixedOutputCount());
         for (const auto& slot : slots)
             setup.inputList.push_back(slot.input);
         const auto isRead = [](const FbSetup::Input& input) { return input.descriptor.assigned(); };
         if (std::none_of(setup.inputList.begin(), setup.inputList.end(), isRead))
-            return report();
+            return false;
 
         setup.domainDescriptor = inputDomain;
-        setup.outputs.resize(outputs.size());
-        try
-        {
-            configure(setup);
-            if (!setup.rejected.empty() && (params.getErrorPolicy() == MultiReader2ErrorPolicy::Invalidate ||
-                                            std::none_of(setup.inputList.begin(), setup.inputList.end(), isRead)))
-                throw std::runtime_error(joined(setup.rejected));
-            apply(setup);
-        }
-        catch (const std::exception& e)
-        {
-            return fail(e.what());
-        }
-        running = true;
-        setupWarnings = std::move(setup.rejected);
-        setupWarnings.insert(setupWarnings.end(), setup.warnings.begin(), setup.warnings.end());
-        report();
+        configure(setup);
+        if (!setup.rejected.empty() && (params.getErrorPolicy() == MultiReader2ErrorPolicy::Invalidate ||
+                                        std::none_of(setup.inputList.begin(), setup.inputList.end(), isRead)))
+            throw std::runtime_error(this->joined(setup.rejected));
+        for (const auto& reason : setup.rejected)
+            this->addWarning(reason);
+        apply(setup);
+        return true;
     }
 
     void apply(const FbSetup& setup)
@@ -641,21 +570,14 @@ private:
 
         const auto rule = inputDomain.getRule().getParameters();
         inputDelta = rule.get("delta");
-        gridStart = rule.get("start");
+        ruleStart = rule.get("start");
+        gridStart = ruleStart;
         if (const auto reference = inputDomain.getReferenceDomainInfo(); reference.assigned() && reference.getReferenceDomainOffset().assigned())
             gridStart += static_cast<Int>(reference.getReferenceDomainOffset());
-        if (outputs.empty())
-            return;
         const auto outputDomain =
             hop == 1 ? inputDomain
-                     : DataDescriptorBuilderCopy(inputDomain).setRule(LinearDataRule(inputDelta * static_cast<Int>(hop), rule.get("start"))).build();
-        setDescriptor(domainSignal, outputDomain);
-        for (SizeT i = 0; i < outputs.size(); ++i)
-        {
-            if (!setup.outputs[i].assigned())
-                throw std::logic_error(fmt::format("configure set no descriptor for output {}", outputs[i].getLocalId()));
-            setDescriptor(outputs[i], setup.outputs[i]);
-        }
+                     : DataDescriptorBuilderCopy(inputDomain).setRule(LinearDataRule(inputDelta * static_cast<Int>(hop), ruleStart)).build();
+        this->applyOutputs(setup, outputDomain);
     }
 
     void allocateBuffers(SizeT requested)
@@ -680,41 +602,6 @@ private:
         }
     }
 
-    static std::string joined(const std::vector<std::string>& parts)
-    {
-        std::string text;
-        for (const auto& part : parts)
-            text += (text.empty() ? "" : "; ") + part;
-        return text;
-    }
-
-    static void setDescriptor(const SignalConfigPtr& signal, const DataDescriptorPtr& descriptor)
-    {
-        if (signal.getDescriptor() != descriptor)
-            signal.setDescriptor(descriptor);
-    }
-
-    void fail(const std::string& message)
-    {
-        running = false;
-        restartWindows();
-        for (const auto& output : outputs)
-            setDescriptor(output, nullptr);
-        setStatus(ComponentStatus::Error, message);
-    }
-
-    void setStatus(ComponentStatus level, const std::string& message)
-    {
-        this->setComponentStatusWithMessage(level, message);
-        setFailing(level == ComponentStatus::Error);
-    }
-
-    void setFailing(bool value)
-    {
-        if (failing.exchange(value) != value && onErrorChanged)
-            onErrorChanged(value);
-    }
-
     // The reader only knows that an input was refused; this puts the reason in its place
     std::string readerMessage() const
     {
@@ -734,12 +621,11 @@ private:
         return message;
     }
 
-    void report()
+    std::pair<ComponentStatus, std::string> inputStatus() override
     {
         if (slots.empty())
-            return setStatus(ComponentStatus::Warning, "No signals connected!");
+            return {ComponentStatus::Warning, "No signals connected!"};
         auto level = lastStatus.getStatus();
-        std::string message = readerMessage();
         if (level == ComponentStatus::Error)
         {
             const auto inputs = lastStatus.getInputs();
@@ -750,14 +636,7 @@ private:
             if (onlyDisconnected)
                 level = ComponentStatus::Warning;
         }
-        for (const auto& warning : {joined(setupWarnings), processWarning})
-        {
-            if (warning.empty())
-                continue;
-            level = ComponentStatus::Warning;
-            message += (message.empty() ? "" : "; ") + warning;
-        }
-        setStatus(level, message);
+        return {level, readerMessage()};
     }
 
     // ---- ports of OneAlwaysEmpty
@@ -801,12 +680,9 @@ private:
     std::vector<bool> accepted;  // per slot: read, and not rejected by the block
     DataDescriptorPtr inputDomain;
     Int inputDelta = 1;
+    Int ruleStart = 0;
     Int gridStart = 0;  // the domain's start and reference offset, in ticks
 
-    SignalConfigPtr domainSignal;
-    std::vector<SignalConfigPtr> outputs;
-
-    bool running = false;  // the last configure succeeded
     bool restarted = true;
     bool aligned = false;  // the next sample continues the window grid
     SizeT window = 1;
@@ -818,11 +694,6 @@ private:
     std::vector<void*> targets;
     SizeT carried = 0;  // samples kept at the front of every slot for the next window
     Int carriedTick = 0;
-
-    std::vector<std::string> setupWarnings;  // what configure rejected or warned about
-    std::string processWarning;
-    std::atomic<bool> failing{false};
-    std::function<void(bool)> onErrorChanged;
 
     InputPortConfigPtr freePort;
     std::string portPrefix;

@@ -17,8 +17,10 @@
 #include <cmath>
 #include <complex>
 #include <future>
+#include <functional>
 #include <memory>
 #include <thread>
+#include <utility>
 
 namespace processing_fb_tests
 {
@@ -655,6 +657,324 @@ private:
 
 using ModeParentFb = CommonSettingsFb<ModeFb>;
 
+struct PhaseSettings
+{
+    bool threePhase;
+    void declare(const SettingsBinder& bind) { bind(threePhase, BoolProperty("ThreePhase", False)); }
+};
+
+// Power of one or three phases: the setting decides the ports and the outputs
+class PhasePowerFb final : public ProcessingFb<PhaseSettings>
+{
+public:
+    explicit PhasePowerFb(const FbArgs& args)
+        : ProcessingFb(CreateType(args.moduleInfo), args)
+    {
+        updatePorts();
+    }
+
+    static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo)
+    {
+        return makeFbType("TestPhasePowerInstance", "Power", "", FunctionBlockInputPolicy::SettingsDriven, moduleInfo);
+    }
+
+    static FunctionBlockTypePtr CreateParentType(const ModuleInfoPtr& moduleInfo)
+    {
+        return makeFbType("TestPhasePower", "Power group", "", FunctionBlockInputPolicy::Fixed, moduleInfo, "TestPhasePowerInstance");
+    }
+
+private:
+    void updatePorts()
+    {
+        if (settings.threePhase)
+        {
+            setInputs({"U1", "I1", "U2", "I2", "U3", "I3"});
+            setOutputs({"P1", "P2", "P3"});
+        }
+        else
+        {
+            setInputs({"U1", "I1"});
+            setOutputs({"P1"});
+        }
+    }
+
+    void settingsChanged() override { updatePorts(); }
+
+    void configure(FbSetup& setup) override
+    {
+        for (SizeT phase = 0; phase < setup.inputs().size() / 2; ++phase)
+            setup.setOutput(phase, float64());
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT phase = 0; phase < samples.inputCount() / 2; ++phase)
+            for (SizeT i = 0; i < samples.count(); ++i)
+                samples.output(phase)[i] = samples.input(2 * phase)[i] * samples.input(2 * phase + 1)[i];
+    }
+};
+
+// A copy of the input, and a free output with a sample only where the limit is crossed
+class CrossingFb final : public ProcessingFb<LimitSettings>
+{
+public:
+    explicit CrossingFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Crossing", "Crossing", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Copy", "Crossing"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, float64());
+        setup.setOutput(1, DataDescriptorBuilder().setSampleType(SampleType::UInt8).build(), setup.eventDomain());
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        if (samples.restarted())
+            above = false;
+        for (SizeT i = 0; i < samples.count(); ++i)
+        {
+            samples.output()[i] = samples.input()[i];
+            if ((samples.input()[i] > settings.limit) == above)
+                continue;
+            above = !above;
+            send<std::uint8_t>(1, samples.time(i), above);
+        }
+    }
+
+    bool above = false;
+};
+
+// Stands for an external module: takes a job at once and finishes it when the test says so, on another thread
+struct Engine
+{
+    struct Job
+    {
+        std::vector<double> data;
+        std::function<void(double)> done;
+        std::atomic<bool> cancelled{false};
+    };
+
+    std::vector<std::shared_ptr<Job>> jobs;
+
+    void finishAll()
+    {
+        std::thread([jobs = std::exchange(jobs, {})]
+        {
+            for (const auto& job : jobs)
+                if (!job->cancelled)
+                    job->done(*std::max_element(job->data.begin(), job->data.end()));
+        }).join();
+    }
+};
+
+// The engine calculates the maximum of each window. A new window cancels the job before it if CancelOlder is set
+struct AsyncSettings
+{
+    bool cancelOlder;
+    double scale;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(cancelOlder, BoolProperty("CancelOlder", False));
+        bind(scale, FloatProperty("Scale", 1.0));
+    }
+};
+
+class AsyncMaxFb final : public ProcessingFb<AsyncSettings>
+{
+public:
+    explicit AsyncMaxFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("AsyncMax", "AsyncMax", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Max"})
+    {
+    }
+
+    std::shared_ptr<Engine> engine = std::make_shared<Engine>();
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        setup.setOutput(0, float64(), setup.eventDomain());
+        setup.setWindow(2);
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT row = 0; row < samples.count(); ++row)
+        {
+            if (settings.cancelOlder && !engine->jobs.empty())
+                engine->jobs.back()->cancelled = true;
+            auto job = std::make_shared<Engine::Job>();
+            job->data.assign(samples.window(row), samples.window(row) + 2);
+            job->done = [this, run = currentRun(), time = samples.time(row)](double max)
+            {
+                run.commit([&]
+                {
+                    if (max < 0)
+                        throw std::runtime_error("negative maximum");
+                    send(0, time, settings.scale * max);
+                });
+            };
+            engine->jobs.push_back(std::move(job));
+        }
+    }
+};
+
+struct CounterSettings
+{
+    bool on;
+    void declare(const SettingsBinder& bind) { bind(on, BoolProperty("On", False)); }
+};
+
+// No reader and no input: another thread produces the samples
+class CounterFb final : public BaseFb<CounterSettings>
+{
+public:
+    explicit CounterFb(const FbArgs& args)
+        : BaseFb(makeFbType("Counter", "Counter", "", FunctionBlockInputPolicy::Fixed, nullptr), args)
+    {
+        setOutputs({"Count"});
+    }
+
+private:
+    bool configureRun() override
+    {
+        if (!settings.on)
+            return false;
+        FbOutputSetup setup(outputCount());
+        setup.setOutput(0,
+                        float64(),
+                        DataDescriptorBuilder()
+                            .setSampleType(SampleType::Int64)
+                            .setTickResolution(Ratio(1, 1000))
+                            .setUnit(Unit("s", -1, "seconds", "time"))
+                            .setRule(ExplicitDataRule())
+                            .build());
+        applyOutputs(setup);
+        context.getScheduler().scheduleWork(Work([this, run = currentRun()]
+        {
+            for (Int i = 0; i < 3; ++i)
+                run.commit([&] { send(0, 10 * i, static_cast<double>(i)); });
+        }));
+        return true;
+    }
+};
+
+// What a company adds once to all its blocks: an interface with its implementation
+DECLARE_OPENDAQ_INTERFACE(ITestLogin, IBaseObject)
+{
+    virtual ErrCode INTERFACE_FUNC login(IString* key) = 0;
+};
+
+template <typename TFb>
+class LoginLayer : public TFb
+{
+public:
+    using TFb::TFb;
+
+    ErrCode INTERFACE_FUNC login(IString* key) override
+    {
+        return daqTry([&]
+        {
+            loggedIn = StringPtr::Borrow(key) == "key";
+            loginChanged();
+        });
+    }
+
+protected:
+    virtual void loginChanged()
+    {
+    }
+
+    std::atomic<bool> loggedIn{false};
+};
+
+template <typename TSettings = NoFbSettings, typename TOwnSettings = NoFbSettings>
+class CompanyFb : public LoginLayer<ProcessingFb<TSettings, TOwnSettings, ITestLogin>>
+{
+protected:
+    using LoginLayer<ProcessingFb<TSettings, TOwnSettings, ITestLogin>>::LoginLayer;
+
+    void loginChanged() override { this->reconfigure(); }
+
+    void beforeConfigure() override
+    {
+        if (!this->loggedIn)
+            throw std::runtime_error("not logged in");
+    }
+};
+
+class CompanyGainFb final : public CompanyFb<ScaleSettings>
+{
+public:
+    explicit CompanyGainFb(const FbArgs& args)
+        : CompanyFb(makeFbType("CompanyGain", "Gain", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"}, {"Output"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override { setup.setOutput(0, float64()); }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT i = 0; i < samples.count(); ++i)
+            samples.output()[i] = settings.scale * samples.input()[i];
+    }
+};
+
+using CompanyScaleGroup = LoginLayer<CommonSettingsFb<ScaleFb, ITestLogin>>;
+
+// One output per volt of the input's range, free or not, and the mistakes a block can make with them
+struct RangeSettings
+{
+    bool free;
+    SizeT mistake;
+
+    void declare(const SettingsBinder& bind)
+    {
+        bind(free, BoolProperty("Free", False));
+        bind(mistake, IntProperty("Mistake", 0));
+    }
+};
+
+class RangeFb final : public ProcessingFb<RangeSettings>
+{
+public:
+    explicit RangeFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Range", "Range", "", FunctionBlockInputPolicy::Fixed, nullptr), args, {"Input"})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        const Int volts = setup.inputs()[0].descriptor.getValueRange().getHighValue();
+        for (Int i = 0; i < volts; ++i)
+            setup.addOutput("Volt" + std::to_string(i), float64(), settings.free ? setup.eventDomain() : nullptr);
+        if (settings.mistake == 1)
+            setup.addOutput("Volt0", float64());
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        if (settings.mistake == 2)
+            send(9, 0, 1.0);
+        if (settings.mistake == 3)
+            send(0, 0, 1);
+        for (SizeT row = 0; row < samples.count(); ++row)
+            for (SizeT i = 0; i < outputCount(); ++i)
+            {
+                const double value = samples.input()[row] + static_cast<double>(i);
+                if (settings.free || settings.mistake == 4)
+                    send(i, samples.time(row), value);
+                else
+                    samples.output(i)[row] = value;
+            }
+    }
+};
+
 struct Source
 {
     SignalConfigPtr value;
@@ -748,6 +1068,15 @@ protected:
 
     static std::string status(const FunctionBlockPtr& fb) { return fb.getStatusContainer().getStatus("ComponentStatus").getValue(); }
     static std::string message(const FunctionBlockPtr& fb) { return fb.getStatusContainer().getStatusMessage("ComponentStatus"); }
+
+    template <typename TList>
+    static std::vector<std::string> ids(const TList& components)
+    {
+        std::vector<std::string> names;
+        for (const auto& component : components)
+            names.push_back(component.getLocalId());
+        return names;
+    }
 
     void wait() { context.getScheduler().waitAll(); }
     void TearDown() override { wait(); }
@@ -1725,6 +2054,279 @@ TEST_F(ProcessingFbTest, RemovedWhileDataFlows)
     stop = true;
     writer.join();
     EXPECT_EQ(parent.getFunctionBlocks().getCount(), 0u);
+}
+
+TEST_F(ProcessingFbTest, ASettingChangesThePortsAndOutputs)
+{
+    const auto fb = create<PhasePowerFb>();
+    EXPECT_EQ(ids(fb.getInputPorts()), (Names{"U1", "I1"}));
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"P1"}));
+    std::vector<std::unique_ptr<Source>> sources;
+    for (int i = 0; i < 6; ++i)
+        sources.push_back(std::make_unique<Source>(context, "s" + std::to_string(i), number().build()));
+    const auto send = [&](Int offset, SizeT count)
+    {
+        for (SizeT i = 0; i < count; ++i)
+            sources[i]->send<double>(offset, {static_cast<double>(i + 1), 10});
+        wait();
+    };
+    for (SizeT i = 0; i < 2; ++i)
+        fb.getInputPorts()[i].connect(sources[i]->value);
+    wait();
+    Sink p1(context, fb.getSignals()[0]);
+    send(0, 2);
+
+    fb.setPropertyValue("ThreePhase", True);
+    EXPECT_EQ(ids(fb.getInputPorts()), (Names{"U1", "I1", "U2", "I2", "U3", "I3"}));
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"P1", "P2", "P3"}));
+    EXPECT_EQ(fb.getInputPorts()[0].getSignal(), sources[0]->value);
+    EXPECT_EQ(status(fb), "Warning");
+    for (SizeT i = 2; i < 6; ++i)
+        fb.getInputPorts()[i].connect(sources[i]->value);
+    wait();
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    Sink p3(context, fb.getSignals()[2]);
+    send(10, 6);
+    p3.take();
+    EXPECT_EQ(p3.values, (V{30, 100}));
+
+    fb.setPropertyValue("ThreePhase", False);
+    EXPECT_EQ(ids(fb.getInputPorts()), (Names{"U1", "I1"}));
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"P1"}));
+    EXPECT_EQ(sources[2]->value.getConnections().getCount(), 0u);
+    wait();
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    send(20, 2);
+    p1.take();
+    EXPECT_EQ(p1.values, (V{2, 100, 2, 100, 2, 100}));
+    EXPECT_EQ(p1.ticks, (Ticks{0, 1, 10, 11, 20, 21}));
+}
+
+TEST_F(ProcessingFbTest, SavedConnectionsFindPortsAndOutputsOfASetting)
+{
+    using Group = CommonSettingsFb<PhasePowerFb>;
+    const auto saved = create<Group>();
+    saved.setPropertyValue("ThreePhase", True);
+    const auto first = saved.addFunctionBlock("TestPhasePowerInstance");
+    const auto second = saved.addFunctionBlock("TestPhasePowerInstance");
+    second.getInputPorts()[5].connect(first.getSignals()[2]);
+    const auto serializer = JsonSerializer();
+    saved.asPtr<IUpdatable>().serializeForUpdate(serializer);
+
+    const auto loaded = create<Group>();
+    JsonDeserializer().update(loaded.asPtr<IUpdatable>(), serializer.getOutput());
+    ASSERT_EQ(loaded.getFunctionBlocks().getCount(), 2u);
+    const auto port = loaded.getFunctionBlocks()[1].getInputPorts()[5];
+    EXPECT_EQ(port.getLocalId(), "I3");
+    ASSERT_TRUE(port.getSignal().assigned());
+    EXPECT_EQ(port.getSignal(), loaded.getFunctionBlocks()[0].getSignals()[2]);
+}
+
+TEST_F(ProcessingFbTest, PortsChangeWhileDataFlows)
+{
+    const auto fb = create<PhasePowerFb>();
+    Source u(context, "u", number().build());
+    Source i(context, "i", number().build());
+    fb.getInputPorts()[0].connect(u.value);
+    fb.getInputPorts()[1].connect(i.value);
+    std::atomic<bool> stop{false};
+    std::thread writer([&]
+    {
+        for (Int n = 0; !stop; ++n)
+        {
+            u.send<double>(10 * n, V(10, 2.0));
+            i.send<double>(10 * n, V(10, 3.0));
+        }
+    });
+    for (int n = 0; n < 200; ++n)
+        fb.setPropertyValue("ThreePhase", n % 2 == 0);
+    stop = true;
+    writer.join();
+    wait();
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    Sink sink(context, fb.getSignals()[0]);
+    u.send<double>(100000000, {2});
+    i.send<double>(100000000, {3});
+    wait();
+    sink.take();
+    ASSERT_FALSE(sink.values.empty());
+    EXPECT_EQ(sink.values.back(), 6);
+}
+
+TEST_F(ProcessingFbTest, AFreeOutputSendsOnlyWhenTheBlockDoes)
+{
+    const auto fb = create<CrossingFb>();
+    Source source(context, "s", number().build(), 1000, LinearDataRule(2, 100));
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    ASSERT_EQ(status(fb), "Ok") << message(fb);
+    Sink copy(context, fb.getSignals()[0]);
+    Sink crossing(context, fb.getSignals()[1]);
+    source.send<double>(0, {1, 9, 9, 1});
+    source.send<double>(8, {1, 1});
+    source.send<double>(12, {1, 9});
+    wait();
+    copy.take();
+    crossing.take();
+    EXPECT_EQ(copy.values, (V{1, 9, 9, 1, 1, 1, 1, 9}));
+    EXPECT_EQ(copy.ticks, (Ticks{100, 102, 104, 106, 108, 110, 112, 114}));
+    EXPECT_EQ(crossing.values, (V{1, 0, 1}));
+    EXPECT_EQ(crossing.ticks, (Ticks{102, 106, 114}));
+}
+
+TEST_F(ProcessingFbTest, ResultsArriveLaterFromAnotherThread)
+{
+    const auto fb = create<AsyncMaxFb>();
+    const auto engine = static_cast<AsyncMaxFb*>(fb.getObject())->engine;
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {1, 2, 4, 3});
+    wait();
+    sink.take();
+    EXPECT_TRUE(sink.values.empty());
+    engine->finishAll();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 4}));
+    EXPECT_EQ(sink.ticks, (Ticks{0, 2}));
+
+    // From before a configure
+    source.send<double>(4, {5, 6});
+    wait();
+    fb.setPropertyValue("Scale", 10.0);
+    engine->finishAll();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 4}));
+
+    fb.setPropertyValue("CancelOlder", True);
+    source.send<double>(6, {7, 8, 9, 1});
+    wait();
+    engine->finishAll();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 4, 90}));
+    EXPECT_EQ(sink.ticks, (Ticks{0, 2, 8}));
+
+    source.send<double>(10, {-1, -1});
+    wait();
+    engine->finishAll();
+    EXPECT_EQ(status(fb), "Error");
+    EXPECT_EQ(message(fb), "negative maximum");
+    fb.setPropertyValue("Scale", 1.0);
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+}
+
+TEST_F(ProcessingFbTest, ResultsAfterTheBlockIsGoneAreDropped)
+{
+    auto fb = create<AsyncMaxFb>();
+    const auto engine = static_cast<AsyncMaxFb*>(fb.getObject())->engine;
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {1, 2, 3, 4});
+    wait();
+    const auto jobs = engine->jobs;
+    ASSERT_EQ(jobs.size(), 2u);
+    fb.remove();
+    jobs[0]->done(1);
+    fb.release();
+    wait();
+    jobs[1]->done(1);
+    EXPECT_FALSE(sink.port.getSignal().assigned());
+}
+
+TEST_F(ProcessingFbTest, ABlockWithoutAReaderSendsFromAnotherThread)
+{
+    const auto fb = create<CounterFb>();
+    EXPECT_EQ(status(fb), "Ok");
+    Sink sink(context, fb.getSignals()[0]);
+    fb.setPropertyValue("On", True);
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{0, 1, 2}));
+    EXPECT_EQ(sink.ticks, (Ticks{0, 10, 20}));
+    EXPECT_EQ(fb.getSignals(search::Any()).getCount(), 2u);  // Count and its domain
+}
+
+TEST_F(ProcessingFbTest, ACompanyLayerAddsAnInterface)
+{
+    const auto fb = create<CompanyGainFb>();
+    fb.setPropertyValue("Scale", 3.0);
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(status(fb), "Error");
+    EXPECT_EQ(message(fb), "not logged in");
+    checkErrorInfo(fb.asPtr<ITestLogin>()->login(String("key")));
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<double>(0, {1, 2});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{3, 6}));
+    checkErrorInfo(fb.asPtr<ITestLogin>()->login(String("wrong")));
+    EXPECT_EQ(message(fb), "not logged in");
+
+    const auto group = create<CompanyScaleGroup>();
+    EXPECT_TRUE(group.supportsInterface<ITestLogin>());
+    group.addFunctionBlock("TestScaleInstance");
+    EXPECT_EQ(group.getFunctionBlocks().getCount(), 1u);
+}
+
+TEST_F(ProcessingFbTest, AddedOutputsFollowTheDescriptorAndCanBeFree)
+{
+    const auto fb = create<RangeFb>();
+    const auto volts = [](Int high) { return number().setValueRange(daq::Range(0, high)).build(); };
+    const auto all = [&] { return fb.getSignals(search::Any()).getCount(); };
+    Source source(context, "s", volts(2));
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"Volt0", "Volt1"}));
+    EXPECT_EQ(all(), 3u);
+    Sink sink(context, fb.getSignals()[1]);
+    source.send<double>(0, {1});
+    wait();
+    fb.setPropertyValue("Free", True);
+    EXPECT_EQ(all(), 4u);
+    source.send<double>(1, {2});
+    source.value.setDescriptor(volts(3));
+    source.send<double>(2, {3});
+    wait();
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"Volt0", "Volt1", "Volt2"}));
+    fb.setPropertyValue("Free", False);
+    EXPECT_EQ(all(), 4u);
+    source.send<double>(3, {4});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 3, 4, 5}));
+    EXPECT_EQ(sink.ticks, (Ticks{0, 1, 2, 3}));
+    source.value.setDescriptor(volts(1));
+    wait();
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"Volt0"}));
+}
+
+TEST_F(ProcessingFbTest, OutputMistakesAreReported)
+{
+    const auto fb = create<RangeFb>();
+    Source source(context, "s", number().build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    fb.setPropertyValue("Mistake", 1);
+    EXPECT_EQ(message(fb), "Two outputs are named Volt0");
+    auto afterASample = [&, offset = Int(0)](Int mistake, bool free) mutable
+    {
+        fb.setPropertyValue("Mistake", mistake);
+        fb.setPropertyValue("Free", free);
+        source.send<double>(offset++, {1});
+        wait();
+        return message(fb);
+    };
+    EXPECT_EQ(afterASample(2, true), "send to output index 9; number of outputs: 2");
+    EXPECT_EQ(afterASample(3, true), "Output Volt0: send was called with another sample type");
+    EXPECT_EQ(afterASample(4, false), "Output Volt0 is sent by the base");
+    afterASample(0, true);
+    EXPECT_EQ(status(fb), "Ok") << message(fb);
 }
 
 }

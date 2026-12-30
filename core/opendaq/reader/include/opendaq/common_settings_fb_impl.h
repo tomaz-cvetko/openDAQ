@@ -26,13 +26,13 @@ BEGIN_NAMESPACE_OPENDAQ
 // Experimental: the API may change between releases
 //
 // Holds the common settings of every nested `Child` and pushes them down; reads no signal itself. Its status warns while a
-// nested block is in error. `Child` is a ProcessingFb with `CreateType(moduleInfo)` and `CreateParentType(moduleInfo)`
-template <typename Child>
-class CommonSettingsFb final : public FunctionBlockImpl<IFunctionBlock>
+// nested block is in error. `Child` is a BaseFb or ProcessingFb with `CreateType(moduleInfo)` and `CreateParentType(moduleInfo)`
+template <typename Child, typename... Interfaces>
+class CommonSettingsFb : public FunctionBlockImpl<IFunctionBlock, Interfaces...>
 {
 public:
     explicit CommonSettingsFb(const FbArgs& args)
-        : FunctionBlockImpl<IFunctionBlock>(Child::CreateParentType(args.moduleInfo), args.context, args.parent, args.localId)
+        : FunctionBlockImpl<IFunctionBlock, Interfaces...>(Child::CreateParentType(args.moduleInfo), args.context, args.parent, args.localId)
         , moduleInfo(args.moduleInfo)
         , childType(Child::CreateType(args.moduleInfo))
     {
