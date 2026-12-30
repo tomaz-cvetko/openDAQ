@@ -83,7 +83,7 @@ Cpp::
 +
 [source,cpp]
 ----
-daq::FunctionBlockPtr fb = instance.addFunctionBlock("RefFBModuleFFT");
+daq::FunctionBlockPtr fb = instance.addFunctionBlock("RefFBModuleFFTGroup");
 // Function Block appears under FunctionBlocks of the instance
 daq::ListPtr<IFunctionBlock> fbs = instance.getFunctionBlocks();
 daq::FunctionBlockPtr fb1 = fbs[fbs.getCount() - 1];
@@ -93,7 +93,7 @@ Python::
 +
 [source,python]
 ----
-fb = instance.add_function_block("RefFBModuleFFT")
+fb = instance.add_function_block("RefFBModuleFFTGroup")
 # Function Block appears under FunctionBlocks of the instance
 fbs = instance.function_blocks
 fb1 = fbs[-1]
@@ -103,7 +103,7 @@ C#::
 +
 [source,csharp]
 ----
-FunctionBlock fb = instance.AddFunctionBlock("RefFBModuleFFT");
+FunctionBlock fb = instance.AddFunctionBlock("RefFBModuleFFTGroup");
 // Function Block appears under FunctionBlocks of the instance
 IListObject<FunctionBlock> fbs = instance.GetFunctionBlocks();
 FunctionBlock fb1 = fbs[fbs.Count - 1];
@@ -149,6 +149,42 @@ Additionally, the parent Function Block can publish a standard nested Function B
 It can also publish or hide xref:explanations:signals.adoc[Signals], Input Ports, and properties of child function 
 blocks. For example, a power calculation Function Block could contain a standard IIR filter Function Block. However, 
 power FB can hide many of its properties like cutoff frequency.
+
+A parent can also hold the settings that its nested Function Blocks have in common. The reference Scaling and FFT
+Function Blocks work this way: the parent has the common properties, and each nested Function Block processes one Signal.
+A nested Function Block can also have properties of its own, such as `OutputName` of Scaling. The parent's status is a
+warning while any of its nested Function Blocks is in error.
+
+[tabs]
+====
+Cpp::
++
+[source,cpp]
+----
+daq::FunctionBlockPtr group = instance.addFunctionBlock("RefFBModuleScalingGroup");
+group.setPropertyValue("Scale", 2.0);
+daq::FunctionBlockPtr scaling = group.addFunctionBlock("RefFBModuleScalingInstance");
+scaling.getInputPorts()[0].connect(signal);
+----
+Python::
++
+[source,python]
+----
+group = instance.add_function_block("RefFBModuleScalingGroup")
+group.set_property_value("Scale", 2.0)
+scaling = group.add_function_block("RefFBModuleScalingInstance")
+scaling.input_ports[0].connect(signal)
+----
+C#::
++
+[source,csharp]
+----
+FunctionBlock group = instance.AddFunctionBlock("RefFBModuleScalingGroup");
+group.SetPropertyValue("Scale", 2.0);
+FunctionBlock scaling = group.AddFunctionBlock("RefFBModuleScalingInstance");
+scaling.GetInputPorts()[0].Connect(signal);
+----
+====
 
 [#channel]
 == Channels

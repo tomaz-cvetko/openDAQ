@@ -25,7 +25,8 @@ if __name__ == "__main__":
     device = daq_utils.add_simulator(instance)
 
     # Add scaling function block and print initial statuses
-    scaling = instance.add_function_block('RefFBModuleScaling')
+    scaling_group = instance.add_function_block('RefFBModuleScalingGroup')
+    scaling = scaling_group.add_function_block('RefFBModuleScalingInstance')
     print_statuses(scaling)
 
     # Connect invalid signal (simulator time signal)

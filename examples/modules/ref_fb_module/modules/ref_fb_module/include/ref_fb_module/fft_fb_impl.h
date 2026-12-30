@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2025 openDAQ d.o.o.
+ * Copyright 2022-2026 openDAQ d.o.o.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,72 +15,53 @@
  */
 
 #pragma once
+#include <opendaq/common_settings_fb_impl.h>
+#include <opendaq/processing_fb_impl.h>
 #include <ref_fb_module/common.h>
-#include <opendaq/function_block_ptr.h>
-#include <opendaq/function_block_impl.h>
-#include <opendaq/signal_config_ptr.h>
-#include <opendaq/block_reader_ptr.h>
-#include <opendaq/event_packet_ptr.h>
+
 #include <kiss_fft.h>
 
+#include <memory>
+#include <vector>
+
 BEGIN_NAMESPACE_REF_FB_MODULE
+
 namespace FFT
 {
 
-constexpr size_t defaultBlockSize = 1024;
-constexpr size_t maxSampleReadCount = 100000;
+struct FFTSettings
+{
+    SizeT lineCount;
 
-class FFTFbImpl final : public FunctionBlock
+    void declare(const SettingsBinder& bind);
+};
+
+class FFTFbImpl final : public ProcessingFb<FFTSettings>
 {
 public:
-    explicit FFTFbImpl(const ModuleInfoPtr& moduleInfo, const ContextPtr& ctx, const ComponentPtr& parent, const StringPtr& localId);
-    ~FFTFbImpl() override;
+    explicit FFTFbImpl(const FbArgs& args);
 
     static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
+    static FunctionBlockTypePtr CreateParentType(const ModuleInfoPtr& moduleInfo);
 
 private:
-    InputPortPtr inputPort;
-    bool configValid = false;
+    void configure(FbSetup& setup) override;
+    void process(const FbSamples& samples) override;
 
-    DataDescriptorPtr inputDataDescriptor;
-    DataDescriptorPtr inputDomainDataDescriptor;
+    struct FreePlan
+    {
+        void operator()(kiss_fft_cfg plan) const
+        {
+            kiss_fft_free(plan);
+        }
+    };
 
-    DataDescriptorPtr outputDataDescriptor;
-    DataDescriptorPtr outputDomainDataDescriptor;
-
-    SampleType inputSampleType;
-
-    SignalConfigPtr outputSignal;
-    SignalConfigPtr outputDomainSignal;
-
-    BlockReaderPtr linearReader;
-
-    size_t blockSize;
-    size_t maxBlockReadCount;
-    std::vector<float> inputData;
-    std::vector<uint64_t> inputDomainData;
-
-
-    kiss_fft_cfg cfg;
-    std::vector<kiss_fft_cpx> fftIn;
-    std::vector<kiss_fft_cpx> fftOut;
-
-    void createInputPorts();
-    void createSignals();
-
-    void calculate();
-    void processData(SizeT readAmount);
-    void processEventPacket(const EventPacketPtr& packet);
-
-    bool processSignalDescriptorChanged(const DataDescriptorPtr& inputDataDescriptor,
-                                        const DataDescriptorPtr& inputDomainDataDescriptor);
-
-    void configure();
-
-    void initProperties();
-    void propertyChanged(bool configure);
-    void readProperties();
+    std::unique_ptr<kiss_fft_state, FreePlan> plan;
+    std::vector<kiss_fft_cpx> time;
+    std::vector<kiss_fft_cpx> spectrum;
 };
+
+using FFTGroupFbImpl = CommonSettingsFb<FFTFbImpl>;
 
 }
 

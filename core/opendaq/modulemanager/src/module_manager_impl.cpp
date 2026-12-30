@@ -1328,12 +1328,8 @@ StringPtr ModuleManagerImpl::ConvertIfOldIdFB(const StringPtr& id)
 {
     if (id == "ref_fb_module_classifier")
         return "RefFBModuleClassifier";
-    if (id == "ref_fb_module_fft")
-        return "RefFBModuleFFT";
     if (id == "ref_fb_module_renderer")
         return "RefFBModuleRenderer";
-    if (id == "ref_fb_module_scaling")
-        return "RefFBModuleScaling";
     if (id == "ref_fb_module_statistics")
         return "RefFBModuleStatistics";
     if (id == "ref_fb_module_trigger")

@@ -28,7 +28,9 @@ if __name__ == "__main__":
 
     # Add the Scaling and Renderer function blocks
     renderer_fb = instance.add_function_block('RefFBModuleRenderer')
-    scaling_fb = instance.add_function_block('RefFBModuleScaling')
+    # The group holds the settings of the scaling function blocks nested in it
+    scaling_group = instance.add_function_block('RefFBModuleScalingGroup')
+    scaling_fb = scaling_group.add_function_block('RefFBModuleScalingInstance')
 
     # Connect the simulator signal to both function blocks
     # We also connect the scaling output to the renderer's 2nd input port
@@ -45,10 +47,10 @@ if __name__ == "__main__":
     print('Sleeping for 5 seconds...')
     time.sleep(5)
 
-    # Adjusting the "scale" property to 10 scales the input signal by a factor of 10
+    # Adjusting the "Scale" property to 10 scales the input signal by a factor of 10
     # The change in signal can be observed in the renderer
-    print('Adjusting the \"scale\" property of the scaling function block to 10...')
-    scaling_fb.set_property_value('scale', 10)
+    print('Adjusting the \"Scale\" property of the scaling group to 10...')
+    scaling_group.set_property_value('Scale', 10)
 
     print('Sleeping for 5 seconds...')
     time.sleep(5)

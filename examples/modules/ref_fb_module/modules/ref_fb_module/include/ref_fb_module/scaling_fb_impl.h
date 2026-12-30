@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2025 openDAQ d.o.o.
+ * Copyright 2022-2026 openDAQ d.o.o.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,68 +15,50 @@
  */
 
 #pragma once
+#include <opendaq/common_settings_fb_impl.h>
+#include <opendaq/processing_fb_impl.h>
 #include <ref_fb_module/common.h>
-#include <opendaq/function_block_ptr.h>
-#include <opendaq/function_block_type_factory.h>
-#include <opendaq/function_block_impl.h>
-#include <opendaq/signal_config_ptr.h>
 
-#include "opendaq/data_packet_ptr.h"
-#include "opendaq/event_packet_ptr.h"
+#include <string>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
-    
+
 namespace Scaling
 {
 
-class ScalingFbImpl final : public FunctionBlock
+struct ScalingSettings
 {
-public:
-    explicit ScalingFbImpl(const ModuleInfoPtr& moduleInfo, const ContextPtr& ctx, const ComponentPtr& parent, const StringPtr& localId);
-    ~ScalingFbImpl() override = default;
-
-    static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
-
-private:
-    InputPortPtr inputPort;
-
-    DataDescriptorPtr inputDataDescriptor;
-    DataDescriptorPtr inputDomainDataDescriptor;
-
-    DataDescriptorPtr outputDataDescriptor;
-    DataDescriptorPtr outputDomainDataDescriptor;
-
-    SampleType inputSampleType;
-
-    SignalConfigPtr outputSignal;
-    SignalConfigPtr outputDomainSignal;
-
-    Float scale;
-    Float offset;
-    Float outputHighValue;
-    Float outputLowValue;
-    Bool useCustomOutputRange;
+    double scale;
+    double offset;
+    bool useCustomOutputRange;
+    double outputHighValue;
+    double outputLowValue;
     std::string outputUnit;
+
+    void declare(const SettingsBinder& bind);
+};
+
+struct ScalingOwnSettings
+{
     std::string outputName;
 
-    void createInputPorts();
-    void createSignals();
-
-    template <SampleType InputSampleType>
-    void processDataPacket(DataPacketPtr&& packet, ListPtr<IPacket>& outQueue, ListPtr<IPacket>& outDomainQueue);
-
-    void processEventPacket(const EventPacketPtr& packet);
-    void onPacketReceived(const InputPortPtr& port) override;
-
-    void processSignalDescriptorChanged(const DataDescriptorPtr& inputDataDescriptor,
-                                        const DataDescriptorPtr& inputDomainDataDescriptor);
-
-    void configure();
-
-    void initProperties();
-    void propertyChanged(bool configure);
-    void readProperties();
+    void declare(const SettingsBinder& bind);
 };
+
+class ScalingFbImpl final : public ProcessingFb<ScalingSettings, ScalingOwnSettings>
+{
+public:
+    explicit ScalingFbImpl(const FbArgs& args);
+
+    static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
+    static FunctionBlockTypePtr CreateParentType(const ModuleInfoPtr& moduleInfo);
+
+private:
+    void configure(FbSetup& setup) override;
+    void process(const FbSamples& samples) override;
+};
+
+using ScalingGroupFbImpl = CommonSettingsFb<ScalingFbImpl>;
 
 }
 

@@ -170,8 +170,11 @@ TEST_F(RefFbModuleTest, GetAvailableComponentTypes)
     ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModulePowerReader"));
     ASSERT_EQ("RefFBModulePowerReader", functionBlockTypes.get("RefFBModulePowerReader").getId());
 
-    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleScaling"));
-    ASSERT_EQ("RefFBModuleScaling", functionBlockTypes.get("RefFBModuleScaling").getId());
+    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleScalingGroup"));
+    ASSERT_EQ("RefFBModuleScalingInstance", functionBlockTypes.get("RefFBModuleScalingGroup").getCommonSettingsTypeId());
+
+    ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleFFTGroup"));
+    ASSERT_EQ("RefFBModuleFFTInstance", functionBlockTypes.get("RefFBModuleFFTGroup").getCommonSettingsTypeId());
 
     ASSERT_TRUE(functionBlockTypes.hasKey("RefFBModuleClassifier"));
     ASSERT_EQ("RefFBModuleClassifier", functionBlockTypes.get("RefFBModuleClassifier").getId());
@@ -230,7 +233,7 @@ TEST_F(RefFbModuleTest, ScalingVersion)
 {
     auto module = CreateModule();
 
-    auto fb = module.createFunctionBlock("RefFBModuleScaling", nullptr, "fb");
+    auto fb = module.createFunctionBlock("RefFBModuleScalingGroup", nullptr, "fb").addFunctionBlock("RefFBModuleScalingInstance");
     ASSERT_EQ(fb.getFunctionBlockType().getModuleInfo().getVersionInfo(), module.getModuleInfo().getVersionInfo());
 }
 
@@ -315,9 +318,7 @@ TEST_F(RefFbModuleTest, AddFunctionBlockBackwardsCompat)
     }
 
     instance.addFunctionBlock("ref_fb_module_classifier");
-    instance.addFunctionBlock("ref_fb_module_fft");
     // instance.addFunctionBlock("ref_fb_module_renderer");
-    instance.addFunctionBlock("ref_fb_module_scaling");
     instance.addFunctionBlock("ref_fb_module_statistics");
     instance.addFunctionBlock("ref_fb_module_trigger");
 }
@@ -356,10 +357,12 @@ TEST_F(RefFbModuleTest, ScalingWithReferenceDomainOffset)
     auto help = ReferenceDomainOffsetHelper();
 
     // Create function block
-    auto fb = help.module.createFunctionBlock("RefFBModuleScaling", nullptr, "FB");
+    auto group = help.module.createFunctionBlock("RefFBModuleScalingGroup", nullptr, "FB");
+    auto fb = group.addFunctionBlock("RefFBModuleScalingInstance");
 
     // Set input (port) and output (signal) of the function block
     fb.getInputPorts()[0].connect(help.signal);
+    help.context.getScheduler().waitAll();  // the reader drops what arrives before it is configured
 
     // Call helper method
     auto domainData = help.sendAndReceive(fb.getSignals()[0]);
@@ -432,25 +435,25 @@ TEST_F(RefFbModuleTest, StatisticsWithReferenceDomainOffset)
 TEST_F(RefFbModuleTest, FFTWithReferenceDomainOffset)
 {
     // Create helper
-    auto help = ReferenceDomainOffsetHelper(2048);
+    auto help = ReferenceDomainOffsetHelper(4096);
 
     // Create function block
-    auto fb = help.module.createFunctionBlock("RefFBModuleFFT", nullptr, "FB");
+    auto group = help.module.createFunctionBlock("RefFBModuleFFTGroup", nullptr, "FB");
+    auto fb = group.addFunctionBlock("RefFBModuleFFTInstance");
 
     // Set input (port) and output (signal) of the function block
     fb.getInputPorts()[0].connect(help.signal);
-    auto reader = PacketReader(fb.getSignals()[0]);
+    help.context.getScheduler().waitAll();  // the reader drops what arrives before it is configured
 
     // Call helper method
     auto domainData = help.sendAndReceive(fb.getSignals()[0]);
 
     // Check domain data
 
-    // input data:             0, 1, 2, 3, 4
-    // input domain:           104, 109, 114, 119, 124 (offset = 1, start = 3, reference domain offset = 100, delta = 5)
-    //                          ^
+    // input domain: 104, 109, 114, ... is samples 20, 21, 22, ... counted from the origin (offset = 1, start = 3,
+    // reference domain offset = 100, delta = 5); the first spectrum starts at sample 2048
 
-    ASSERT_EQ(domainData[0], 104);
+    ASSERT_EQ(domainData[0], 104 + (2048 - 20) * 5);
 }
 
 TEST_F(RefFbModuleTest, ClassifierWithReferenceDomainOffset)
