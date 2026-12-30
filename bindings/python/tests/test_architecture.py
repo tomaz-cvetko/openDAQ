@@ -73,7 +73,8 @@ class TestDocumentationArchitectureGuide(opendaq_test.TestCase):
     def test_connect_signal(self):
         instance = opendaq.Instance()
         device = instance.add_device("daqref://device0")
-        fb = instance.add_function_block("RefFBModuleStatistics")
+        statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+        fb = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
         signal = device.signals_recursive[0]
         input_port = fb.input_ports[0]
         # doc code
@@ -84,7 +85,7 @@ class TestDocumentationArchitectureGuide(opendaq_test.TestCase):
     def test_create_fb(self):
         instance = opendaq.Instance()
         # doc code
-        fb = instance.add_function_block("RefFBModuleStatistics")
+        fb = instance.add_function_block("RefFBModuleStatisticsGroup")
         fbs = instance.function_blocks
         fb1 = fbs[-1]
         assert fb1 == fb
@@ -94,7 +95,8 @@ class TestDocumentationArchitectureGuide(opendaq_test.TestCase):
     def test_input_port_connection(self):
         instance = opendaq.Instance()
         device = instance.add_device("daqref://device0")
-        fb = instance.add_function_block("RefFBModuleStatistics")
+        statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+        fb = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
         signal = device.signals_recursive[0]
         input_port = fb.input_ports[0]
         # doc code
@@ -107,7 +109,8 @@ class TestDocumentationArchitectureGuide(opendaq_test.TestCase):
     def test_connection_dequeue(self):
         instance = opendaq.Instance()
         device = instance.add_device("daqref://device0")
-        fb = instance.add_function_block("RefFBModuleStatistics")
+        statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+        fb = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
         signal = device.signals_recursive[0]
         input_port = fb.input_ports[0]
         input_port.connect(signal)

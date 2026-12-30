@@ -32,6 +32,9 @@ using namespace daq;
 
 struct ClassifierTestHelper
 {
+    // Blocks end at multiples of the block size, so one starts at the second sample
+    static constexpr Int blockStart = 1000;
+
     void setUp(SampleType signalType = SampleType::UInt64, RangePtr signalRange = Range(-10, 10), bool domainSync = true)
     {
         sentSamples = 0;
@@ -51,12 +54,21 @@ struct ClassifierTestHelper
         domainSignal = CreateDomainSignal(context, domainSync);
         signal.setDomainSignal(domainSignal);
 
-        classifierFb = RegisterClassifier(getInstance(), getInputSignal());
+        classifierGroup = instance.addFunctionBlock("RefFBModuleClassifierGroup");
+        classifierFb = classifierGroup.addFunctionBlock("RefFBModuleClassifierInstance");
+        classifierFb.getInputPorts()[0].connect(signal);
+        scheduler.waitAll();  // the reader drops what arrives before it is configured
     }
 
     InstancePtr getInstance() const
     {
         return this->instance;
+    }
+
+    // Holds the settings
+    FunctionBlockPtr getGroup() const
+    {
+        return this->classifierGroup;
     }
 
     FunctionBlockPtr getClassifier() const
@@ -134,14 +146,6 @@ struct ClassifierTestHelper
         return domain;
     }
 
-    static FunctionBlockPtr RegisterClassifier(InstancePtr instance, SignalConfigPtr inputSignal)
-    {
-        auto classifierFb = instance.addFunctionBlock("RefFBModuleClassifier");
-        const auto classifierInputPort = classifierFb.getInputPorts()[0];
-        classifierInputPort.connect(inputSignal);
-        return classifierFb;
-    }
-
 protected:
     bool domainIsSync{};
     InstancePtr instance;
@@ -149,6 +153,7 @@ protected:
     SchedulerPtr scheduler;
     SignalConfigPtr signal;
     SignalConfigPtr domainSignal;
+    FunctionBlockPtr classifierGroup;
     FunctionBlockPtr classifierFb;
 
     size_t sentSamples;

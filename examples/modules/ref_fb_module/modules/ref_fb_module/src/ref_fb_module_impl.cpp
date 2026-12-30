@@ -46,13 +46,13 @@ DictPtr<IString, IFunctionBlockType> RefFBModule::onGetAvailableFunctionBlockTyp
     types.set(typeVideoPlayer.getId(), typeVideoPlayer);
 #endif
 
-    const auto typeStatistics = Statistics::StatisticsFbImpl::CreateType(moduleInfo);
+    const auto typeStatistics = Statistics::StatisticsFbImpl::CreateParentType(moduleInfo);
     types.set(typeStatistics.getId(), typeStatistics);
 
     const auto typeScaling = Scaling::ScalingFbImpl::CreateParentType(moduleInfo);
     types.set(typeScaling.getId(), typeScaling);
 
-    const auto typeClassifier = Classifier::ClassifierFbImpl::CreateType(moduleInfo);
+    const auto typeClassifier = Classifier::ClassifierFbImpl::CreateParentType(moduleInfo);
     types.set(typeClassifier.getId(), typeClassifier);
 
     const auto typeTrigger = Trigger::TriggerFbImpl::CreateType(moduleInfo);
@@ -93,9 +93,9 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
         return fb;
     }
 #endif
-    if (id == Statistics::StatisticsFbImpl::CreateType(moduleInfo).getId())
+    if (id == Statistics::StatisticsFbImpl::CreateParentType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Statistics::StatisticsFbImpl>(moduleInfo, context, parent, localId, config);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Statistics::StatisticsGroupFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
     if (id == Scaling::ScalingFbImpl::CreateParentType(moduleInfo).getId())
@@ -103,9 +103,9 @@ FunctionBlockPtr RefFBModule::onCreateFunctionBlock(const StringPtr& id,
         FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Scaling::ScalingGroupFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
-    if (id == Classifier::ClassifierFbImpl::CreateType(moduleInfo).getId())
+    if (id == Classifier::ClassifierFbImpl::CreateParentType(moduleInfo).getId())
     {
-        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Classifier::ClassifierFbImpl>(moduleInfo, context, parent, localId);
+        FunctionBlockPtr fb = createWithImplementation<IFunctionBlock, Classifier::ClassifierGroupFbImpl>(FbArgs{moduleInfo, context, parent, localId});
         return fb;
     }
     if (id == Trigger::TriggerFbImpl::CreateType(moduleInfo).getId())

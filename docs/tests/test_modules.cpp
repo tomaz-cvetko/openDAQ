@@ -114,7 +114,7 @@ TEST_F(ModulesTest, CreateComponents)
     ASSERT_TRUE(it != availableDevices.end());
 
     daq::DictPtr<daq::IString, daq::IFunctionBlockType> functionBlockTypes = fbModule.getAvailableFunctionBlockTypes();
-    daq::FunctionBlockTypePtr statisticsFbType = functionBlockTypes.get("RefFBModuleStatistics");
+    daq::FunctionBlockTypePtr statisticsFbType = functionBlockTypes.get("RefFBModuleStatisticsGroup");
     
 #if defined(OPENDAQ_ENABLE_NATIVE_STREAMING)
     daq::DictPtr<daq::IString, daq::IServerType> nativeStreamingServerTypes =
@@ -242,8 +242,8 @@ TEST_F(ModulesTest, InstanceModules)
     daq::DictPtr<daq::IString, daq::IFunctionBlockType> functionBlockTypes = instance.getAvailableFunctionBlockTypes();
 
     // Add the statistics function block, if available
-    if (functionBlockTypes.hasKey("RefFBModuleStatistics"))
-        daq::FunctionBlockPtr functionBlock = instance.addFunctionBlock("RefFBModuleStatistics");
+    if (functionBlockTypes.hasKey("RefFBModuleStatisticsGroup"))
+        daq::FunctionBlockPtr functionBlock = instance.addFunctionBlock("RefFBModuleStatisticsGroup");
 }
 
 END_NAMESPACE_OPENDAQ

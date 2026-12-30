@@ -4,8 +4,8 @@
 #
 # A function block can have the following child component types: Input Ports, Signals, Function Blocks.
 # A function block that's a child of another is called a "nested function block". These can be added/removed
-# in a manner similar to how this would be done with devices. This example showcases how a trigger function
-# block is added and removed from the statistics function block.
+# in a manner similar to how this would be done with devices. This example shows how statistics function
+# blocks are added to and removed from their group, which holds the settings they share.
 ##
 
 import opendaq as daq
@@ -16,19 +16,19 @@ import daq_utils
 if __name__ == "__main__":
     instance = daq.Instance()
 
-    # Add the Trigger function block
-    print('Adding statistics function block')
-    statistics_fb = instance.add_function_block('RefFBModuleStatistics')
+    # Add the group
+    print('Adding statistics group')
+    statistics_group = instance.add_function_block('RefFBModuleStatisticsGroup')
 
-    # Add nested function blocks (Trigger)
-    available_nested_blocks = statistics_fb.available_function_block_types
+    # Add nested function blocks
+    available_nested_blocks = statistics_group.available_function_block_types
     nested_fbs = []
     for fb_type in available_nested_blocks.values():
-        daq_utils.add_and_append_fb(statistics_fb, fb_type.Id, nested_fbs)
+        daq_utils.add_and_append_fb(statistics_group, fb_type.Id, nested_fbs)
 
     # Print names of added nested function blocks and remove them
     print('\nAdded nested blocks')
     for fb in nested_fbs:
         daq_utils.print_indented('- ' + fb.name, 1)
-        statistics_fb.remove_function_block(fb)
+        statistics_group.remove_function_block(fb)
 

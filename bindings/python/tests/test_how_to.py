@@ -19,11 +19,12 @@ class TestDocumentationHowTo(opendaq_test.TestCase):
             print(function_block_type)
 
         # If there is no Statistics Function Block available, exit with an error
-        if not "RefFBModuleStatistics" in function_block_types.keys():
+        if not "RefFBModuleStatisticsGroup" in function_block_types.keys():
             self.assertTrue(False, "Function block not found")
 
         # Add Function Block on the host computer
-        function_block = instance.add_function_block("RefFBModuleStatistics")
+        statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+        function_block = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
 
         # Print Function Block type info
         function_block_type = function_block.function_block_type
@@ -40,18 +41,19 @@ class TestDocumentationHowTo(opendaq_test.TestCase):
         device = instance.add_device('daqref://device0')
 
         # Add Function Block on the host computer
-        function_block = instance.add_function_block("RefFBModuleStatistics")
+        statistics_group = instance.add_function_block("RefFBModuleStatisticsGroup")
+        function_block = statistics_group.add_function_block("RefFBModuleStatisticsInstance")
 
         # List properties of the Function Block
-        function_block_properties = function_block.visible_properties
+        function_block_properties = statistics_group.visible_properties
         for prop in function_block_properties:
             print(prop.name)
 
         # Print current block size
-        currentBlockSize = function_block.get_property_value("BlockSize")
+        currentBlockSize = statistics_group.get_property_value("BlockSize")
         print("Current block size is %d" % (currentBlockSize))
         # Configure the properties of the Function Block
-        function_block.set_property_value("BlockSize", 100)
+        statistics_group.set_property_value("BlockSize", 100)
 
         # Connect the first Signal of the first Channel from the Device to the first Input Port on the Function Block
         function_block.input_ports[0].connect(device.channels[0].signals[0])

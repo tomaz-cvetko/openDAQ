@@ -11,6 +11,7 @@ set(TEST_SOURCES test_ref_fb_module.cpp
                  test_fb_sum.cpp
                  test_fb_scaling.cpp
                  test_fb_fft.cpp
+                 test_fb_classifier.cpp
 )
 
 add_executable(${TEST_APP} ${TEST_SOURCES}
