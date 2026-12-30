@@ -14,6 +14,7 @@ set(TEST_SOURCES test_factories.cpp
                  test_date.cpp
                  test_block_reader.cpp
                  test_processing_fb.cpp
+                 test_packet_sink_fb.cpp
                  test_time_reader.cpp
                  test_multi_reader.cpp
                  test_stream_reader_from_input_port.cpp
