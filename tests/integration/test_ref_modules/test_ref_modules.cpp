@@ -1122,10 +1122,13 @@ TEST_F(RefModulesTest, ScalingFbStatuses)
     const std::string message = scalingFb.getStatusContainer().getStatusMessage("ComponentStatus");
     ASSERT_NE(message.find("domain"), std::string::npos) << message;
 
+    // The logger is asynchronous, so earlier lines can still arrive
+    const std::string expected = "Component RefFBModuleScalingGroup_1 status changed to Warning with message: Nested function blocks in error: 1";
     logger.flush();
-    ASSERT_TRUE(privateSink.waitForMessage(100));
-    ASSERT_EQ(privateSink.getLastMessage(),
-              "Component RefFBModuleScalingGroup_1 status changed to Warning with message: Nested function blocks in error: 1");
+    ASSERT_TRUE(privateSink.waitForMessage(5000));
+    for (int i = 0; i < 500 && privateSink.getLastMessage() != expected; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(privateSink.getLastMessage(), expected);
 }
 
 TEST_F(RefModulesTest, DISABLED_RunDeviceScalingPerformanceTest)
