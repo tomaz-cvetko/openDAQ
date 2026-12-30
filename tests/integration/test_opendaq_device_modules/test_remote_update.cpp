@@ -38,8 +38,8 @@ protected:
 
         if (addFunctionBlocks)
         {
-            auto rootFb = instance.addFunctionBlock("RefFBModuleTimeDelay");
-            auto childFb = child.addFunctionBlock("RefFBModuleTimeDelay");
+            auto rootFb = instance.addFunctionBlock("RefFBModulePowerReader");
+            auto childFb = child.addFunctionBlock("RefFBModulePowerReader");
 
             rootFb.getInputPorts()[0].connect(child.getSignalsRecursive()[0]);
             childFb.getInputPorts()[0].connect(instance.getSignalsRecursive()[0]);
@@ -328,7 +328,7 @@ TEST_F(RemoteModulesUpdateTest, GatewayDeviceRemapNative)
 
     auto client = setupBaseInstance();
     client.setRootDevice("daqref.root://device0");
-    auto clientFb = client.addFunctionBlock("RefFBModuleTimeDelay");
+    auto clientFb = client.addFunctionBlock("RefFBModulePowerReader");
     addDevice(client, ConnectionType::Native, 4843);
 
     auto clientSig = client.getChannels()[0].getSignals()[0];
@@ -387,7 +387,7 @@ TEST_F(RemoteModulesUpdateTest, GatewayDeviceRemapNative)
 TEST_F(RemoteModulesUpdateTest, RemapWithConnectionStringNative)
 {
     auto instance = setupBaseInstance();
-    auto clientFb = instance.addFunctionBlock("RefFBModuleTimeDelay");
+    auto clientFb = instance.addFunctionBlock("RefFBModulePowerReader");
     configureNativeClientInstance(instance);
 
     clientFb.getInputPorts()[0].connect(instance.getDevices()[0].getSignalsRecursive()[0]);
@@ -426,7 +426,7 @@ TEST_F(RemoteModulesUpdateTest, RemapWithConnectionStringNative)
 TEST_F(RemoteModulesUpdateTest, RemapWithConnectionStringOPCUA)
 {
     auto instance = setupBaseInstance();
-    auto clientFb = instance.addFunctionBlock("RefFBModuleTimeDelay");
+    auto clientFb = instance.addFunctionBlock("RefFBModulePowerReader");
     configureOpcuaClientInstance(instance);
 
     clientFb.getInputPorts()[0].connect(instance.getDevices()[0].getSignalsRecursive()[0]);

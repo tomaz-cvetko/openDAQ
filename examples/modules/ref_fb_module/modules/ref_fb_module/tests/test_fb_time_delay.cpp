@@ -1,279 +1,139 @@
-#include <opendaq/context_factory.h>
+#include <opendaq/instance_factory.h>
+#include <opendaq/module_ptr.h>
+#include <opendaq/opendaq.h>
 #include <ref_fb_module/module_dll.h>
-#include <opendaq/data_descriptor_factory.h>
-#include <opendaq/signal_factory.h>
-#include <opendaq/packet_factory.h>
-#include <opendaq/input_port_factory.h>
-#include <thread>
-
-#include <testutils/memcheck_listener.h>
+#include <testutils/testutils.h>
 
 using namespace daq;
 
-using TimeDelayFbTest = testing::Test;
-
-static ModulePtr createModule(const ContextPtr& context)
+class TimeDelayTest : public testing::Test
 {
+protected:
+    void SetUp() override
+    {
+        const auto logger = Logger();
+        context = Context(Scheduler(logger), logger, TypeManager(), nullptr, nullptr);
+        createModule(&module, context);
+        group = module.createFunctionBlock("RefFBModuleTimeDelayGroup", nullptr, "group");
+        fb = group.addFunctionBlock("RefFBModuleTimeDelayInstance");
+
+        domain = SignalWithDescriptor(context, timeDescriptor(LinearDataRule(1, 0)), nullptr, "time");
+        input = SignalWithDescriptor(context, DataDescriptorBuilder().setSampleType(SampleType::Int64).build(), nullptr, "input");
+        input.setDomainSignal(domain);
+    }
+
+    static DataDescriptorPtr timeDescriptor(const DataRulePtr& rule)
+    {
+        return DataDescriptorBuilder()
+            .setSampleType(SampleType::Int64)
+            .setRule(rule)
+            .setTickResolution(Ratio(1, 1000))
+            .setUnit(Unit("s", -1, "seconds", "time"))
+            .setOrigin("1970-01-01T00:00:00")
+            .build();
+    }
+
+    void connect()
+    {
+        fb.getInputPorts()[0].connect(input);
+        context.getScheduler().waitAll();
+        sink = PacketReader(fb.getSignals()[0]);
+    }
+
+    DataPacketPtr packet(SizeT count, Int time, const NumberPtr& valueOffset = nullptr)
+    {
+        const auto domainPacket = DataPacket(domain.getDescriptor(), count, time);
+        return DataPacketWithDomain(domainPacket, input.getDescriptor(), count, valueOffset);
+    }
+
+    DataPacketPtr pass(const DataPacketPtr& data)
+    {
+        domain.sendPacket(data.getDomainPacket());
+        input.sendPacket(data);
+        context.getScheduler().waitAll();
+        DataPacketPtr last;
+        for (const auto& received : sink.readAll())
+            if (const auto output = received.asPtrOrNull<IDataPacket>(); output.assigned())
+                last = output;
+        return last;
+    }
+
+    std::string status() const { return fb.getStatusContainer().getStatus("ComponentStatus").getValue(); }
+
+    static Int firstTick(const DataPacketPtr& data) { return *static_cast<Int*>(data.getDomainPacket().getData()); }
+
+    ContextPtr context;
     ModulePtr module;
-    auto logger = Logger();
-    createModule(&module, context);
-    return module;
-}
-
-static DataDescriptorPtr CreateDataDescriptor(SampleType sampleType, const DataRulePtr& rule = LinearDataRule(1, 0))
-{
-    return DataDescriptorBuilder().setSampleType(sampleType)
-                                  .setRule(LinearDataRule(1, 0))
-                                  .build();
-}
-
-static DataDescriptorPtr CreateTimeDescriptor(const DataRulePtr& rule = LinearDataRule(1, 0))
-{
-    return DataDescriptorBuilder().setSampleType(SampleType::Int64)
-                                  .setRule(rule)
-                                  .setTickResolution(Ratio(1, 1))
-                                  .setUnit(Unit("s", -1, "seconds", "time"))
-                                  .setOrigin("1970-01-01T00:00:00")
-                                  .build();
-}
-
-static void PacketCompare(const DataPacketPtr& lhs, const DataPacketPtr& rhs, bool checkData = true)
-{
-    ASSERT_EQ(lhs.getRawDataSize(), rhs.getRawDataSize());
-    ASSERT_EQ(memcmp(lhs.getRawData(), rhs.getRawData(), lhs.getRawDataSize()), 0);
-
-    ASSERT_EQ(lhs.getDataSize(), rhs.getDataSize());
-    if (checkData)
-        ASSERT_EQ(memcmp(lhs.getData(), rhs.getData(), lhs.getDataSize()), 0);
-
-    const auto lhsDomain = lhs.getDomainPacket();
-    const auto rhsDomain = rhs.getDomainPacket();
-
-    if (lhsDomain.assigned())
-        PacketCompare(lhsDomain, rhsDomain, false);
-}
-
-TEST_F(TimeDelayFbTest, Create)
-{
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-    
+    FunctionBlockPtr group;
     FunctionBlockPtr fb;
-    ASSERT_NO_THROW(fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id"));
-    ASSERT_TRUE(fb.assigned());
+    SignalConfigPtr domain;
+    SignalConfigPtr input;
+    PacketReaderPtr sink;
+};
 
-    // check default properties
-    ASSERT_TRUE(fb.hasProperty("TimeDelay"));
-    ASSERT_EQ(fb.getPropertyValue("TimeDelay"), 0);
-
-    // check input and outputs
-    ASSERT_EQ(fb.getInputPorts().getCount(), 1u);
-    ASSERT_EQ(fb.getSignals().getCount(), 1u);
-}
-
-TEST_F(TimeDelayFbTest, CreateWithConfig)
+TEST_F(TimeDelayTest, MovesTheTimeOfEverySample)
 {
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-
-    auto fbConfig = module.getAvailableFunctionBlockTypes().get("RefFBModuleTimeDelay").createDefaultConfig();
-    ASSERT_TRUE(fbConfig.hasProperty("TimeDelay"));
-    ASSERT_EQ(fbConfig.getPropertyValue("TimeDelay"), 0);
-
-    fbConfig.setPropertyValue("TimeDelay", 100);
-
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id", fbConfig);
-    ASSERT_EQ(fb.getPropertyValue("TimeDelay"), 100);
-}
-
-TEST_F(TimeDelayFbTest, SetTimeDelay)
-{
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id");
-
-    fb.setPropertyValue("TimeDelay", 100);
-    ASSERT_EQ(fb.getPropertyValue("TimeDelay"), 100);
-
-    fb.setPropertyValue("TimeDelay", -100);
-    ASSERT_EQ(fb.getPropertyValue("TimeDelay"), -100);
-}
-
-TEST_F(TimeDelayFbTest, ConnectingSignalWithoutDomain)
-{
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id");
-
-    const auto dataSignal = SignalWithDescriptor(ctx, CreateDataDescriptor(SampleType::Int64), nullptr, "signal");
-    fb.getInputPorts()[0].connect(dataSignal);
-
-    const auto status = fb.getStatusContainer();
-    ASSERT_EQ(status.getStatus("ComponentStatus"), "Error");
-}
-
-TEST_F(TimeDelayFbTest, ConnectingSignalWithLinearDomain)
-{
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id");
-
-    const auto dataSignal = SignalWithDescriptor(ctx, CreateDataDescriptor(SampleType::Int64), nullptr, "signal");
-    const auto domainSignal = SignalWithDescriptor(ctx, CreateTimeDescriptor(), nullptr, "timeSignal");
-    dataSignal.setDomainSignal(domainSignal);
-    fb.getInputPorts()[0].connect(dataSignal);
-
-    const auto status = fb.getStatusContainer();
-    ASSERT_EQ(status.getStatus("ComponentStatus"), "Ok");
-}
-
-TEST_F(TimeDelayFbTest, ConnectingSignalWithExplicitDomain)
-{
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id");
-
-    const auto dataSignal = SignalWithDescriptor(ctx, CreateDataDescriptor(SampleType::Int64), nullptr, "signal");
-    const auto domainSignal = SignalWithDescriptor(ctx, CreateTimeDescriptor(ExplicitDataRule()), nullptr, "timeSignal");
-    dataSignal.setDomainSignal(domainSignal);
-    fb.getInputPorts()[0].connect(dataSignal);
-
-    const auto status = fb.getStatusContainer();
-    ASSERT_EQ(status.getStatus("ComponentStatus"), "Error");
-}
-
-TEST_F(TimeDelayFbTest, SendingLinearData)
-{
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
-
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id");
-
-    const auto dataSignal = SignalWithDescriptor(ctx, CreateDataDescriptor(SampleType::Int64), nullptr, "signal");
-    const auto domainSignal = SignalWithDescriptor(ctx, CreateTimeDescriptor(), nullptr, "timeSignal");
-    dataSignal.setDomainSignal(domainSignal);
-    fb.getInputPorts()[0].connect(dataSignal);
-
-    const auto status = fb.getStatusContainer();
-    ASSERT_EQ(status.getStatus("ComponentStatus"), "Ok");
-
-    const auto inputPort = InputPort(ctx, nullptr, "ip");
-    inputPort.connect(fb.getSignals()[0]);
-
-    // checking with 0 delay
+    connect();
+    const auto send = [this](Int time)
     {
-        constexpr size_t sampleCount = 10;
-        const auto domainPacket = DataPacket(domainSignal.getDescriptor(), sampleCount, 0);
-        const auto dataPacket = DataPacketWithDomain(domainPacket, dataSignal.getDescriptor(), sampleCount, 0);
-
-        domainSignal.sendPacket(domainPacket);
-        dataSignal.sendPacket(dataPacket);
-
-        DataPacketPtr outputPacket;
-        const auto connection = inputPort.getConnection();
-        int timeout = 100;
-        while (timeout-- && !outputPacket.assigned())
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            outputPacket = connection.dequeue().asPtrOrNull<IDataPacket>();
-        }
-        ASSERT_TRUE(outputPacket.assigned());
-        PacketCompare(outputPacket, dataPacket);
-        ASSERT_EQ(outputPacket.getDomainPacket().getOffset(), 0);
-    }
-
-    // checking with 100 delay
-    {
-        fb.setPropertyValue("TimeDelay", 100);
-    
-        constexpr size_t sampleCount = 10;
-        const auto domainPacket = DataPacket(domainSignal.getDescriptor(), sampleCount, 0);
-        const auto dataPacket = DataPacketWithDomain(domainPacket, dataSignal.getDescriptor(), sampleCount, 0);
-
-        domainSignal.sendPacket(domainPacket);
-        dataSignal.sendPacket(dataPacket);
-
-        DataPacketPtr outputPacket;
-        const auto connection = inputPort.getConnection();
-        int timeout = 100;
-        while (timeout-- && !outputPacket.assigned())
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            outputPacket = connection.dequeue().asPtrOrNull<IDataPacket>();
-        }
-        ASSERT_TRUE(outputPacket.assigned());
-    
-        PacketCompare(outputPacket, dataPacket);
-        ASSERT_EQ(outputPacket.getDomainPacket().getOffset(), 100);
-    }
+        const auto data = packet(3, time);
+        for (Int i = 0; i < 3; ++i)
+            static_cast<Int*>(data.getRawData())[i] = (Int{1} << 60) + time + i;  // exact only as an integer
+        const auto output = pass(data);
+        EXPECT_EQ(std::memcmp(output.getData(), data.getData(), 3 * sizeof(Int)), 0);
+        return firstTick(output);
+    };
+    EXPECT_EQ(send(0), 0);
+    group.setPropertyValue("TimeDelay", 100);
+    EXPECT_EQ(send(3), 100003);
+    group.setPropertyValue("TimeDelay", -100);
+    EXPECT_EQ(send(6), -99994);
 }
 
-TEST_F(TimeDelayFbTest, SendingExplicitData)
+TEST_F(TimeDelayTest, CopiesArrays)
 {
-    const auto ctx = NullContext();
-    const auto module = createModule(ctx);
+    input.setDescriptor(DataDescriptorBuilder()
+                            .setSampleType(SampleType::Float32)
+                            .setDimensions(List<IDimension>(Dimension(LinearDimensionRule(1, 0, 4))))
+                            .build());
+    connect();
+    const auto data = packet(2, 0);
+    for (int i = 0; i < 8; ++i)
+        static_cast<float*>(data.getRawData())[i] = static_cast<float>(i);
+    const auto output = pass(data);
+    ASSERT_EQ(output.getRawDataSize(), 8 * sizeof(float));
+    EXPECT_EQ(std::memcmp(output.getRawData(), data.getRawData(), 8 * sizeof(float)), 0);
+}
 
-    auto fb = module.createFunctionBlock("RefFBModuleTimeDelay", nullptr, "id");
+TEST_F(TimeDelayTest, CalculatedAndScaledSamplesKeepTheirValues)
+{
+    input.setDescriptor(DataDescriptorBuilder().setSampleType(SampleType::Int64).setRule(LinearDataRule(2, 1)).build());
+    connect();
+    const auto output = pass(packet(3, 0, 10));
+    const auto* values = static_cast<Int*>(output.getData());
+    EXPECT_EQ(std::vector<Int>(values, values + 3), (std::vector<Int>{11, 13, 15}));
 
-    const auto dataSignal = SignalWithDescriptor(ctx, CreateDataDescriptor(SampleType::Int64, ExplicitDataRule()), nullptr, "signal");
-    const auto domainSignal = SignalWithDescriptor(ctx, CreateTimeDescriptor(), nullptr, "timeSignal");
-    dataSignal.setDomainSignal(domainSignal);
-    fb.getInputPorts()[0].connect(dataSignal);
+    input.setDescriptor(DataDescriptorBuilder()
+                            .setSampleType(SampleType::Float64)
+                            .setPostScaling(LinearScaling(0.5, 1, SampleType::Int16, ScaledSampleType::Float64))
+                            .build());
+    const auto scaled = packet(2, 3);
+    static_cast<std::int16_t*>(scaled.getRawData())[0] = 4;
+    static_cast<std::int16_t*>(scaled.getRawData())[1] = 6;
+    const auto scaledOutput = pass(scaled);
+    EXPECT_EQ(static_cast<double*>(scaledOutput.getData())[0], 3.0);
+    EXPECT_EQ(static_cast<double*>(scaledOutput.getData())[1], 4.0);
+}
 
-    const auto status = fb.getStatusContainer();
-    ASSERT_EQ(status.getStatus("ComponentStatus"), "Ok");
-
-    const auto inputPort = InputPort(ctx, nullptr, "ip");
-    inputPort.connect(fb.getSignals()[0]);
-
-    // checking with 0 delay
-    {
-        constexpr size_t sampleCount = 10;
-        const auto domainPacket = DataPacket(domainSignal.getDescriptor(), sampleCount, 0);
-        const auto dataPacket = DataPacketWithDomain(domainPacket, dataSignal.getDescriptor(), sampleCount, 0);
-
-        domainSignal.sendPacket(domainPacket);
-        dataSignal.sendPacket(dataPacket);
-
-        DataPacketPtr outputPacket;
-        const auto connection = inputPort.getConnection();
-        int timeout = 100;
-        while (timeout-- && !outputPacket.assigned())
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            outputPacket = connection.dequeue().asPtrOrNull<IDataPacket>();
-        }
-        ASSERT_TRUE(outputPacket.assigned());
-        PacketCompare(outputPacket, dataPacket);
-        ASSERT_EQ(outputPacket.getDomainPacket().getOffset(), 0);
-    }
-
-    // checking with 100 delay
-    {
-        fb.setPropertyValue("TimeDelay", 100);
-    
-        constexpr size_t sampleCount = 10;
-        const auto domainPacket = DataPacket(domainSignal.getDescriptor(), sampleCount, 0);
-        const auto dataPacket = DataPacketWithDomain(domainPacket, dataSignal.getDescriptor(), sampleCount, 0);
-
-        domainSignal.sendPacket(domainPacket);
-        dataSignal.sendPacket(dataPacket);
-
-        DataPacketPtr outputPacket;
-        const auto connection = inputPort.getConnection();
-        int timeout = 100;
-        while (timeout-- && !outputPacket.assigned())
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            outputPacket = connection.dequeue().asPtrOrNull<IDataPacket>();
-        }
-        ASSERT_TRUE(outputPacket.assigned());
-    
-        PacketCompare(outputPacket, dataPacket);
-        ASSERT_EQ(outputPacket.getDomainPacket().getOffset(), 100);
-    }
+TEST_F(TimeDelayTest, NeedsALinearDomain)
+{
+    EXPECT_EQ(status(), "Warning");
+    connect();
+    EXPECT_EQ(status(), "Ok");
+    domain.setDescriptor(timeDescriptor(ExplicitDataRule()));
+    context.getScheduler().waitAll();
+    EXPECT_EQ(status(), "Error");
+    domain.setDescriptor(timeDescriptor(LinearDataRule(1, 0)));
+    context.getScheduler().waitAll();
+    EXPECT_EQ(status(), "Ok");
 }

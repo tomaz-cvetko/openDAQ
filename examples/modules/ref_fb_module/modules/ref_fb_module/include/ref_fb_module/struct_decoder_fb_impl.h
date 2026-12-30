@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2025 openDAQ d.o.o.
+ * Copyright 2022-2026 openDAQ d.o.o.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,60 +15,30 @@
  */
 
 #pragma once
+#include <opendaq/processing_fb_impl.h>
 #include <ref_fb_module/common.h>
-#include <opendaq/function_block_ptr.h>
-#include <opendaq/function_block_type_factory.h>
-#include <opendaq/function_block_impl.h>
-#include <opendaq/signal_config_ptr.h>
-#include <opendaq/data_packet_ptr.h>
-#include <opendaq/event_packet_ptr.h>
+
+#include <vector>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
-    
+
 namespace StructDecoder
 {
 
-class StructDecoderFbImpl final : public FunctionBlock
+// One output per field of the input's structs, named after the field
+class StructDecoderFbImpl final : public ProcessingFb<>
 {
 public:
-    explicit StructDecoderFbImpl(const ModuleInfoPtr& moduleInfo,
-                                 const ContextPtr& ctx,
-                                 const ComponentPtr& parent,
-                                 const StringPtr& localId);
-    ~StructDecoderFbImpl() override = default;
+    explicit StructDecoderFbImpl(const FbArgs& args);
 
     static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
 
-    void onPacketReceived(const InputPortPtr& port) override;
-    void onDisconnected(const InputPortPtr& port) override;
-
 private:
-    InputPortPtr inputPort;
+    void configure(FbSetup& setup) override;
+    void process(const FbSamples& samples) override;
 
-    DataDescriptorPtr inputDataDescriptor;
-    DataDescriptorPtr inputDomainDataDescriptor;
-
-    size_t structSize;
-
-    bool configured;
-
-    void createInputPorts();
-
-    void processDataPacket(const DataPacketPtr& packet) const;
-
-    void processEventPacket(const EventPacketPtr& packet);
-
-    void processSignalDescriptorsChangedEventPacket(const EventPacketPtr& eventPacket);
-
-    void configure();
-
-    void initStatuses() const;
-    void setInputStatus(const StringPtr& value) const;
-
-    template <typename T>
-    static void copySample(uint8_t* dest, const uint8_t* source);
-
-    void copySamples(uint8_t* dest, uint8_t* source, const size_t fieldSampleSize, size_t sampleCount) const;
+    std::vector<SizeT> fieldSizes;
+    SizeT structSize = 0;
 };
 
 }

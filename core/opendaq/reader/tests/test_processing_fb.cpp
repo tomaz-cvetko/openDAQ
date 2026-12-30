@@ -527,6 +527,47 @@ private:
     }
 };
 
+// One output per field of a struct of integers, all of them delayed
+struct FieldSettings
+{
+    Int delay;
+    void declare(const SettingsBinder& bind) { bind(delay, IntProperty("Delay", 0)); }
+};
+
+class FieldsFb final : public ProcessingFb<FieldSettings>
+{
+public:
+    explicit FieldsFb(const FbArgs& args)
+        : ProcessingFb(makeFbType("Fields", "Fields", "", FunctionBlockInputPolicy::Fixed, nullptr),
+                       args,
+                       {"Input"},
+                       {},
+                       FbReading{SampleType::Undefined})
+    {
+    }
+
+private:
+    void configure(FbSetup& setup) override
+    {
+        fields = 0;
+        setup.shiftOutputTime(settings.delay);
+        for (const auto& field : setup.inputs()[0].descriptor.getStructFields())
+        {
+            setup.addOutput(field.getName(), float64());
+            ++fields;
+        }
+    }
+
+    void process(const FbSamples& samples) override
+    {
+        for (SizeT i = 0; i < fields; ++i)
+            for (SizeT row = 0; row < samples.count(); ++row)
+                samples.output(i)[row] = samples.input<std::int32_t>()[row * fields + i];
+    }
+
+    SizeT fields = 0;
+};
+
 struct RootSettings
 {
     bool handles;
@@ -1010,8 +1051,9 @@ struct Source
     template <typename T>
     void send(Int offset, const std::vector<T>& samples)
     {
-        const auto domainPacket = DataPacket(domain.getDescriptor(), samples.size(), offset);
-        const auto packet = DataPacketWithDomain(domainPacket, value.getDescriptor(), samples.size());
+        const SizeT count = samples.size() * sizeof(T) / value.getDescriptor().getRawSampleSize();
+        const auto domainPacket = DataPacket(domain.getDescriptor(), count, offset);
+        const auto packet = DataPacketWithDomain(domainPacket, value.getDescriptor(), count);
         std::copy(samples.begin(), samples.end(), static_cast<T*>(packet.getRawData()));
         domain.sendPacket(domainPacket);
         value.sendPacket(packet);
@@ -2051,6 +2093,57 @@ TEST_F(ProcessingFbTest, ConnectionsCannotFormACycle)
     second.getInputPorts()[0].connect(first.getSignals()[0]);
     EXPECT_THROW(first.getInputPorts()[0].connect(second.getSignals()[0]), CyclicReferenceException);
     EXPECT_FALSE(first.getInputPorts()[0].getSignal().assigned());
+}
+
+TEST_F(ProcessingFbTest, AddedOutputKeepsItsConnectionInAnotherPlace)
+{
+    const auto record = [](const std::vector<std::string>& names)
+    {
+        auto fields = List<IDataDescriptor>();
+        for (const auto& name : names)
+            fields.pushBack(DataDescriptorBuilder().setSampleType(SampleType::Int32).setName(name).build());
+        return DataDescriptorBuilder().setSampleType(SampleType::Struct).setName("Record").setStructFields(fields).build();
+    };
+    const auto fb = create<FieldsFb>();
+    Source source(context, "s", record({"a", "b"}));
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"a", "b"}));
+
+    Sink sink(context, fb.getSignals()[1]);
+    source.send<std::int32_t>(0, {1, 2});
+    source.value.setDescriptor(record({"b", "c", "d"}));
+    source.send<std::int32_t>(2, {3, 4, 5});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{2, 3}));
+
+    fb.getInputPorts()[0].disconnect();
+    wait();
+    EXPECT_EQ(ids(fb.getSignals()), (Names{"b", "c", "d"}));
+}
+
+TEST_F(ProcessingFbTest, OutputTimeIsShifted)
+{
+    const auto fb = create<FieldsFb>();
+    Source source(context,
+                  "s",
+                  DataDescriptorBuilder()
+                      .setSampleType(SampleType::Struct)
+                      .setName("Record")
+                      .setStructFields(List<IDataDescriptor>(DataDescriptorBuilder().setSampleType(SampleType::Int32).setName("a").build()))
+                      .build());
+    fb.getInputPorts()[0].connect(source.value);
+    wait();
+    Sink sink(context, fb.getSignals()[0]);
+    source.send<std::int32_t>(5, {1, 2});
+    wait();
+    fb.setPropertyValue("Delay", -100);
+    source.send<std::int32_t>(7, {3});
+    wait();
+    sink.take();
+    EXPECT_EQ(sink.values, (V{1, 2, 3}));
+    EXPECT_EQ(sink.ticks, (Ticks{5, 6, -93}));
 }
 
 TEST_F(ProcessingFbTest, RemovedWhileDataFlows)

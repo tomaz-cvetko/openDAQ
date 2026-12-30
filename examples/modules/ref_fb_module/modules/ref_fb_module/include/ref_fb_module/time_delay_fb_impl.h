@@ -1,5 +1,5 @@
 /*
- * Copyright 2022-2025 openDAQ d.o.o.
+ * Copyright 2022-2026 openDAQ d.o.o.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,62 +15,39 @@
  */
 
 #pragma once
+#include <opendaq/common_settings_fb_impl.h>
+#include <opendaq/processing_fb_impl.h>
 #include <ref_fb_module/common.h>
-#include <opendaq/function_block_impl.h>
-#include <opendaq/data_packet_ptr.h>
-#include <opendaq/event_packet_ptr.h>
-#include <opendaq/time_reader.h>
 
 BEGIN_NAMESPACE_REF_FB_MODULE
 
 namespace TimeDelay
 {
 
-class TimeDelayFbImpl final : public FunctionBlock
+struct TimeDelaySettings
 {
-public:
-    explicit TimeDelayFbImpl(const ContextPtr& ctx, 
-                            const ComponentPtr& parent, 
-                            const StringPtr& localId, 
-                            const PropertyObjectPtr& config);
+    Int seconds;
 
-    static FunctionBlockTypePtr CreateType();
-
-    void onPacketReceived(const InputPortPtr& port) override;
-    void handleDataPacket(const DataPacketPtr& packet);
-    void handleEventPacket(const EventPacketPtr& packet);
-
-private:
-    void initProperties();
-    void applyConfig(const PropertyObjectPtr& config);
-    void initSignals();
-    void initInputPorts();
-
-    void updateTimeDelay(Int timeDelay);
-
-    Int timeDelay{0};
-
-    SignalConfigPtr dataSignal;
-    SignalConfigPtr domainSignal;
-
-    InputPortConfigPtr inputPort;
-
-    DataDescriptorPtr dataDescriptor;
-    DataDescriptorPtr domainDescriptor;
-    
-    DataRuleType dataRuleType;
-    DataRuleType domainRuleType;
-
-    RatioPtr domainTickResolution;
+    void declare(const SettingsBinder& bind);
 };
 
-OPENDAQ_DECLARE_CLASS_FACTORY_WITH_INTERFACE(
-    INTERNAL_FACTORY, TimeScalerFb, IFunctionBlock,
-    IContext*, context,
-    IString*, parentGlobalId,
-    IString*, localId,
-    IPropertyObject*, config
-);
+// Copies the samples and moves their time, forwards or backwards
+class TimeDelayFbImpl final : public ProcessingFb<TimeDelaySettings>
+{
+public:
+    explicit TimeDelayFbImpl(const FbArgs& args);
+
+    static FunctionBlockTypePtr CreateType(const ModuleInfoPtr& moduleInfo);
+    static FunctionBlockTypePtr CreateParentType(const ModuleInfoPtr& moduleInfo);
+
+private:
+    void configure(FbSetup& setup) override;
+    void process(const FbSamples& samples) override;
+
+    SizeT sampleSize = 0;
+};
+
+using TimeDelayGroupFbImpl = CommonSettingsFb<TimeDelayFbImpl>;
 
 }
 

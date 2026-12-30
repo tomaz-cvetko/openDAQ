@@ -163,7 +163,7 @@ static InstancePtr CreateUpdatedServerInstance()
     addRefDeviceModule(server);
     addNativeServerModule(server);
 
-    server.addFunctionBlock("RefFBModuleTimeDelay");
+    server.addFunctionBlock("RefFBModulePowerReader");
     const auto refDevice = server.addDevice("daqref://device0");
     refDevice.setPropertyValue("NumberOfChannels", 3);
 
@@ -2651,7 +2651,7 @@ TEST_F(NativeDeviceModulesTest, Reconnection)
 
     auto fbs = device.getFunctionBlocks(search::Recursive(search::Any()));
     ASSERT_EQ(fbs.getCount(), 1u);
-    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleTimeDelay");
+    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModulePowerReader");
 
     ASSERT_TRUE(client.getContext().getTypeManager().hasType("TestEnumType"));
 
@@ -3164,7 +3164,7 @@ TEST_F(NativeDeviceModulesTest, ReconnectionRestoreClientConfigDeviceLocked)
 
     auto fbs = client.getDevices()[0].getFunctionBlocks(search::Recursive(search::Any()));
     ASSERT_EQ(fbs.getCount(), 1u);
-    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModuleTimeDelay");
+    ASSERT_EQ(fbs[0].getFunctionBlockType().getId(), "RefFBModulePowerReader");
 
     ASSERT_TRUE(client.getContext().getTypeManager().hasType("TestEnumType"));
 
